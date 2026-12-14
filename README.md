@@ -126,6 +126,13 @@ Inside an attached session, Ctrl+A then D detaches it so it keeps running.
 It needs only `dpkg-deb` and `gzip`, and no root. The version comes from
 `VERSION = "..."` near the top of `screen-manager`.
 
+## How it was made
+
+Screen Manager was written with the help of an AI assistant (Perplexity). I've
+used and tested it on my own machine, Debian 13 with the MATE desktop. Bug
+reports and pull requests are welcome, especially from other desktops and
+distributions.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
