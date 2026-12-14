@@ -1,0 +1,1687 @@
+#!/usr/bin/env python3
+# Screen Manager - a small GTK 3 desktop program for GNU screen sessions.
+#
+# Create, rename, attach, detach and kill screen sessions, manage the windows
+# inside them, send commands, watch their screens live and save their output,
+# all without memorising screen's keyboard shortcuts.
+#
+# Run:  screen-manager                    open the window
+#       screen-manager --autostart login  start the "when I log in" sessions
+#       screen-manager --autostart boot   start the "when the computer starts" sessions
+#       screen-manager --autostart all    start every enabled autostart session now
+#       screen-manager --version
+#
+# Needs: python3, python3-gi, gir1.2-gtk-3.0 and screen
+#        (all on Debian: su -c 'apt install screen python3-gi gir1.2-gtk-3.0')
+
+import getpass
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
+
+APP_NAME = "Screen Manager"
+VERSION = "1.1.1"
+HOME = os.path.expanduser("~")
+CONF_PATH = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"),
+                         "screen-manager.json")
+DEFAULTS = {
+    "terminal": "auto",
+    "refresh_seconds": 3,
+    "log_dir": os.path.join(HOME, "screenlogs"),
+    "scrollback": 5000,
+    "live_preview": True,
+    "confirm_kill": True,
+    "shell": os.environ.get("SHELL") or "/bin/bash",
+    "window_size": [1060, 700],
+    "pane_position": 250,
+}
+TERMINALS = ["mate-terminal", "xfce4-terminal", "gnome-terminal", "konsole", "tilix",
+             "guake", "xterm", "x-terminal-emulator"]
+# Letters, numbers and a few symbols. No spaces or dots: screen uses "PID.name"
+# internally, so dots in names make sessions hard to tell apart.
+NAME_RE = re.compile(r"^[A-Za-z0-9_+\-:@,]+$")
+NAME_HELP = "Use letters, numbers and - _ + : @ , only (no spaces or dots)."
+
+
+# ---------------------------------------------------------------- settings
+
+def load_conf():
+    conf = dict(DEFAULTS)
+    try:
+        with open(CONF_PATH) as f:
+            conf.update(json.load(f))
+    except (OSError, ValueError):
+        pass
+    return conf
+
+
+def save_conf(conf):
+    try:
+        os.makedirs(os.path.dirname(CONF_PATH), exist_ok=True)
+        with open(CONF_PATH, "w") as f:
+            json.dump(conf, f, indent=2)
+    except OSError:
+        pass
+
+
+# ------------------------------------------------------------ screen calls
+
+def screen(*args, timeout=5, cwd=None):
+    """Run screen with arguments. Returns (exit code, combined output)."""
+    try:
+        p = subprocess.run(["screen", *args], capture_output=True, text=True,
+                           errors="replace", timeout=timeout, cwd=cwd)
+        return p.returncode, (p.stdout + p.stderr).strip()
+    except subprocess.TimeoutExpired:
+        return 124, "screen did not respond in time."
+    except FileNotFoundError:
+        return 127, "GNU screen is not installed."
+
+
+class Session:
+    def __init__(self, sid, created, status):
+        self.id = sid                      # "12345.name"
+        self.pid, _, self.name = sid.partition(".")
+        self.created = created
+        self.status = status               # Attached / Detached / Dead ??? / Multi, attached
+        self.windows = []
+
+    @property
+    def alive(self):
+        return not self.status.lower().startswith(("dead", "remote"))
+
+    @property
+    def attached(self):
+        return "attached" in self.status.lower()
+
+
+def list_sessions():
+    _, out = screen("-ls")
+    sessions = []
+    for line in out.splitlines():
+        if not line.startswith("\t"):
+            continue
+        parts = [p.strip() for p in line.strip().split("\t") if p.strip()]
+        if not parts or "." not in parts[0] or not parts[0].split(".")[0].isdigit():
+            continue
+        status = parts[-1].strip("()") if len(parts) > 1 else "Unknown"
+        created = parts[1].strip("()") if len(parts) > 2 else ""
+        sessions.append(Session(parts[0], created, status))
+    return sessions
+
+
+WIN_RE = re.compile(r"(\d+)(\S*)\s(.*?)(?=\s{2,}\d+\S*\s|\s*$)")
+
+
+def list_windows(sid):
+    """Windows in a session as dicts: num, title, current, logging."""
+    rc, out = screen("-S", sid, "-Q", "windows", timeout=3)
+    if rc != 0 or not out or not out[0].isdigit():
+        return []
+    wins = []
+    for m in WIN_RE.finditer(out.splitlines()[0]):
+        flags = m.group(2)
+        wins.append({"num": int(m.group(1)), "title": m.group(3).strip() or "(untitled)",
+                     "current": "*" in flags, "logging": "(L)" in flags})
+    return wins
+
+
+def hardcopy(sid, win=None, scrollback=False):
+    """Text currently on a window's screen (plus scrollback if asked)."""
+    tmpdir = os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()
+    fd, path = tempfile.mkstemp(prefix="screen-manager-", suffix=".txt", dir=tmpdir)
+    os.close(fd)
+    os.unlink(path)
+    args = ["-S", sid]
+    if win is not None:
+        args += ["-p", str(win)]
+    args += ["-X", "hardcopy"] + (["-h"] if scrollback else []) + [path]
+    rc, _ = screen(*args)
+    text = None
+    if rc == 0:
+        deadline = time.time() + 1.5
+        while time.time() < deadline and not os.path.exists(path):
+            time.sleep(0.03)
+        time.sleep(0.03)
+        try:
+            with open(path, errors="replace") as f:
+                text = f.read().rstrip() + "\n"
+        except OSError:
+            text = None
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+    return text
+
+
+def stuff(sid, win, text):
+    """Type text into a window. Backslashes, carets and $ are sent literally."""
+    esc = text.replace("\\", "\\\\").replace("^", "\\^").replace("$", "\\$")
+    args = ["-S", sid] + (["-p", str(win)] if win is not None else []) + ["-X", "stuff", esc]
+    return screen(*args)
+
+
+def safe_name(name):
+    return re.sub(r"[^A-Za-z0-9_+\-:@,]", "_", name)
+
+
+def terminal_command(conf, title, argv):
+    term = conf.get("terminal", "auto")
+    if term == "auto" or not shutil.which(term):
+        term = next((t for t in TERMINALS if shutil.which(t)), None)
+    if not term:
+        raise RuntimeError("No terminal program was found. Choose one in Settings.")
+    line = " ".join(shlex.quote(a) for a in argv)
+    if term == "mate-terminal":
+        return ["mate-terminal", "--title", title, "--", *argv]
+    if term == "xfce4-terminal":
+        return ["xfce4-terminal", "--title", title, "-x", *argv]
+    if term == "gnome-terminal":
+        return ["gnome-terminal", "--title", title, "--", *argv]
+    if term == "konsole":
+        return ["konsole", "-p", "tabtitle=" + title, "-e", *argv]
+    if term == "tilix":
+        return ["tilix", "-t", title, "-e", line]
+    if term == "guake":
+        return ["guake", "-n", HOME, "-r", title, "-e", line, "--show"]
+    if term == "xterm":
+        return ["xterm", "-T", title, "-e", *argv]
+    return [term, "-e", *argv]
+
+
+def launch(cmd):
+    subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+# --------------------------------------------------------------- autostart
+
+CONFIG_DIR = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
+AUTOSTART_PATH = os.path.join(CONFIG_DIR, "screen-manager-autostart.json")
+XDG_AUTOSTART_FILE = os.path.join(CONFIG_DIR, "autostart", "screen-manager-autostart.desktop")
+UNIT_NAME = "screen-manager-autostart.service"
+UNIT_PATH = os.path.join(CONFIG_DIR, "systemd", "user", UNIT_NAME)
+AUTOSTART_LOG = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache"),
+                             "screen-manager-autostart.log")
+WHEN = [("never", "Don't start automatically"), ("login", "When I log in"),
+        ("boot", "When the computer starts")]
+WHEN_LABEL = dict(WHEN)
+WHEN_SHORT = {"login": "At login", "boot": "At boot"}
+
+
+def new_spec(**kw):
+    spec = {"name": "", "command": "", "title": "", "folder": HOME, "scrollback": 5000,
+            "keep": True, "log": False, "multi": False, "when": "never", "delay": 0, "enabled": True}
+    spec.update({k: v for k, v in kw.items() if k in spec})
+    return spec
+
+
+def load_autostart():
+    try:
+        with open(AUTOSTART_PATH) as f:
+            data = json.load(f)
+        return [new_spec(**e) for e in data if isinstance(e, dict) and e.get("name")]
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def save_autostart(entries):
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    with open(AUTOSTART_PATH, "w") as f:
+        json.dump([new_spec(**e) for e in entries], f, indent=2)
+
+
+def program_argv(conf, command, keep_open):
+    shell = conf.get("shell") or "/bin/bash"
+    if not command:
+        return []
+    return [shell, "-c", f"{command}; exec {shlex.quote(shell)}" if keep_open else command]
+
+
+def start_session(spec, conf):
+    """Start a detached session from a spec. Returns (ok, message)."""
+    name = spec["name"]
+    args = ["-dmS", name, "-h", str(int(spec.get("scrollback") or 5000))]
+    if spec.get("title"):
+        args += ["-t", spec["title"]]
+    logpath = None
+    if spec.get("log"):
+        logdir = os.path.expanduser(conf.get("log_dir") or DEFAULTS["log_dir"])
+        try:
+            os.makedirs(logdir, exist_ok=True)
+            logpath = os.path.join(logdir, f"{safe_name(name)}-{time.strftime('%Y%m%d-%H%M%S')}.log")
+            args += ["-L", "-Logfile", logpath]
+        except OSError as e:
+            logpath = None
+            autostart_log("start", f"{name}: can't use the log folder ({e}); starting without a log")
+    args += program_argv(conf, (spec.get("command") or "").strip(), spec.get("keep", True))
+    folder = os.path.expanduser(spec.get("folder") or HOME)
+    if not os.path.isdir(folder):
+        folder = HOME
+    rc, out = screen(*args, cwd=folder, timeout=10)
+    if rc != 0:
+        return False, out or f"screen exited with code {rc}"
+    if spec.get("multi"):
+        time.sleep(0.2)
+        screen("-S", name, "-X", "multiuser", "on")
+    return True, f"Started session {name}" + (f", logging to {logpath}" if logpath else "")
+
+
+def guess_spec(session, conf):
+    """Work out how a running session was started (command, folder) from /proc."""
+    spec = new_spec(name=session.name, scrollback=conf.get("scrollback", 5000))
+    try:
+        out = subprocess.run(["ps", "-o", "pid=", "--ppid", session.pid], capture_output=True,
+                             text=True, timeout=3).stdout.split()
+        child = min(int(x) for x in out)
+        with open(f"/proc/{child}/cmdline", "rb") as f:
+            argv = [a.decode(errors="replace") for a in f.read().split(b"\0") if a]
+        spec["folder"] = os.readlink(f"/proc/{child}/cwd")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return spec
+    shells = ("sh", "bash", "zsh", "dash", "fish", "ksh")
+    base = os.path.basename(argv[0]).lstrip("-") if argv else ""
+    if len(argv) >= 3 and argv[1] == "-c" and base in shells:
+        cmd = argv[2]
+        m = re.match(r"^(.*); exec \S+$", cmd, re.S)
+        spec["command"], spec["keep"] = (m.group(1), True) if m else (cmd, False)
+    elif argv and not (base in shells and len(argv) <= 2):
+        spec["command"] = " ".join(shlex.quote(a) for a in argv)
+        spec["keep"] = False
+    win = session.windows[0]["title"] if session.windows else ""
+    if win and win not in shells:
+        spec["title"] = win
+    return spec
+
+
+SYSTEM_PATH = "/usr/bin/screen-manager"   # where the .deb package installs it
+
+
+def program_path():
+    """The copy that autostart should run: the one running now if it's the
+    packaged or per-user install, otherwise whichever of those exists."""
+    me = os.path.realpath(__file__)
+    user = os.path.join(HOME, ".local", "bin", "screen-manager")
+    if me in (SYSTEM_PATH, os.path.realpath(user)):
+        return me
+    for path in (user, SYSTEM_PATH):
+        if os.access(path, os.X_OK):
+            return path
+    return me
+
+
+def autostart_hooks_stale(entries):
+    """True when the login/boot hooks are missing or point to another copy."""
+    exe = program_path()
+    active = [e for e in entries if e.get("enabled", True)]
+    for when, path in (("login", XDG_AUTOSTART_FILE), ("boot", UNIT_PATH)):
+        if any(e["when"] == when for e in active):
+            try:
+                with open(path) as f:
+                    if exe not in f.read():
+                        return True
+            except OSError:
+                return True
+    return False
+
+
+def linger_enabled():
+    return os.path.exists(os.path.join("/var/lib/systemd/linger", getpass.getuser()))
+
+
+def systemctl_user(*args):
+    try:
+        p = subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True, timeout=20)
+        return p.returncode, (p.stdout + p.stderr).strip()
+    except (OSError, subprocess.SubprocessError) as e:
+        return 1, str(e)
+
+
+def sync_autostart(entries):
+    """Create or remove the login and boot hooks so they match the entries.
+    Returns a list of problems (empty when everything worked)."""
+    problems = []
+    exe = program_path()
+    active = [e for e in entries if e.get("enabled", True)]
+    if any(e["when"] == "login" for e in active):
+        os.makedirs(os.path.dirname(XDG_AUTOSTART_FILE), exist_ok=True)
+        with open(XDG_AUTOSTART_FILE, "w") as f:
+            f.write("[Desktop Entry]\nType=Application\nName=Screen Manager autostart\n"
+                    "Comment=Starts the screen sessions chosen in Screen Manager\n"
+                    f'Exec="{exe}" --autostart login\nIcon=utilities-terminal\nTerminal=false\n'
+                    "X-GNOME-Autostart-enabled=true\nX-MATE-Autostart-Delay=3\n")
+    elif os.path.exists(XDG_AUTOSTART_FILE):
+        os.remove(XDG_AUTOSTART_FILE)
+    if any(e["when"] == "boot" for e in active):
+        os.makedirs(os.path.dirname(UNIT_PATH), exist_ok=True)
+        with open(UNIT_PATH, "w") as f:
+            f.write("[Unit]\nDescription=Screen Manager: start screen sessions at boot\n\n"
+                    "[Service]\nType=oneshot\nRemainAfterExit=yes\nKillMode=process\n"
+                    f'ExecStart=/bin/sh -lc "exec {shlex.quote(exe)} --autostart boot"\n\n'
+                    "[Install]\nWantedBy=default.target\n")
+        systemctl_user("daemon-reload")
+        rc, out = systemctl_user("enable", UNIT_NAME)
+        if rc != 0:
+            problems.append("Couldn't turn on the boot service: " + (out or f"code {rc}"))
+    elif os.path.exists(UNIT_PATH):
+        systemctl_user("disable", UNIT_NAME)
+        os.remove(UNIT_PATH)
+        systemctl_user("daemon-reload")
+    return problems
+
+
+def autostart_log(mode, msg):
+    try:
+        os.makedirs(os.path.dirname(AUTOSTART_LOG), exist_ok=True)
+        if os.path.exists(AUTOSTART_LOG) and os.path.getsize(AUTOSTART_LOG) > 256 * 1024:
+            os.replace(AUTOSTART_LOG, AUTOSTART_LOG + ".old")
+        with open(AUTOSTART_LOG, "a") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} [{mode}] {msg}\n")
+    except OSError:
+        pass
+
+
+def run_autostart(mode):
+    """Start the enabled autostart sessions for a mode (login, boot or all)."""
+    conf = load_conf()
+    entries = [e for e in load_autostart() if e.get("enabled", True) and e["when"] in ("login", "boot")]
+    if mode == "boot":
+        entries = [e for e in entries if e["when"] == "boot"]
+    elif mode == "login":
+        # Boot sessions normally start from the boot service; this also starts
+        # any it missed (for example if the service couldn't be turned on).
+        entries.sort(key=lambda e: e["when"] != "login")
+    if not entries:
+        autostart_log(mode, "nothing to start")
+        return 0
+    failed = 0
+    for e in entries:
+        running = {x.name for x in list_sessions() if x.alive}
+        if e["name"] in running:
+            autostart_log(mode, f"{e['name']}: already running, skipped")
+            continue
+        delay = max(0, min(int(e.get("delay") or 0), 3600))
+        if delay:
+            time.sleep(delay)
+        try:
+            ok, msg = start_session(e, conf)
+        except Exception as ex:  # keep going with the other sessions
+            ok, msg = False, str(ex)
+        autostart_log(mode, msg if ok else f"{e['name']}: FAILED - {msg}")
+        failed += not ok
+    return 1 if failed else 0
+
+
+# ------------------------------------------------------------- small dialogs
+
+def form_dialog(parent, title, ok_label):
+    d = Gtk.Dialog(title=title, transient_for=parent, modal=True)
+    d.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, ok_label, Gtk.ResponseType.OK)
+    d.set_default_response(Gtk.ResponseType.OK)
+    d.set_position(Gtk.WindowPosition.CENTER_ON_PARENT)
+    grid = Gtk.Grid(row_spacing=8, column_spacing=12)
+    grid.set_border_width(14)
+    d.get_content_area().add(grid)
+    return d, grid
+
+
+def add_row(grid, row, label, widget, hint=None):
+    if label:
+        lab = Gtk.Label(label=label, xalign=1)
+        grid.attach(lab, 0, row, 1, 1)
+        grid.attach(widget, 1, row, 1, 1)
+    else:
+        grid.attach(widget, 1, row, 1, 1)
+    widget.set_hexpand(True)
+    if hint:
+        widget.set_tooltip_text(hint)
+
+
+# ------------------------------------------------------------ output viewer
+
+class OutputViewer(Gtk.Window):
+    """Full scrollback of one window, with find, copy and save."""
+
+    def __init__(self, parent, session, win):
+        super().__init__(title=f"Output - {session.name}, window {win}")
+        self.set_transient_for(parent)
+        self.set_default_size(860, 600)
+        self.sid, self.name, self.win = session.id, session.name, win
+        self.parent_app = parent
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        box.set_border_width(8)
+        self.add(box)
+
+        bar = Gtk.Box(spacing=6)
+        self.find_entry = Gtk.SearchEntry(placeholder_text="Find in output")
+        self.find_entry.connect("activate", self.find_next)
+        bar.pack_start(self.find_entry, True, True, 0)
+        for label, cb, tip in [("Find next", self.find_next, "Jump to the next match (Enter)"),
+                               ("Refresh", self.load, "Read the output again"),
+                               ("Copy all", self.copy_all, "Copy all of it to the clipboard"),
+                               ("Save as...", self.save, "Save it to a text file")]:
+            b = Gtk.Button(label=label)
+            b.set_tooltip_text(tip)
+            b.connect("clicked", cb)
+            bar.pack_start(b, False, False, 0)
+        box.pack_start(bar, False, False, 0)
+
+        sw = Gtk.ScrolledWindow()
+        self.view = Gtk.TextView(editable=False, monospace=True, wrap_mode=Gtk.WrapMode.NONE)
+        sw.add(self.view)
+        box.pack_start(sw, True, True, 0)
+        self.info = Gtk.Label(xalign=0)
+        box.pack_start(self.info, False, False, 0)
+
+        self.connect("key-press-event", self.on_key)
+        self.load()
+        self.show_all()
+        self.find_entry.grab_focus()
+
+    def on_key(self, _w, ev):
+        if ev.keyval == Gdk.KEY_Escape:
+            self.destroy()
+            return True
+        if ev.state & Gdk.ModifierType.CONTROL_MASK and ev.keyval in (Gdk.KEY_f, Gdk.KEY_F):
+            self.find_entry.grab_focus()
+            return True
+        return False
+
+    def load(self, *_):
+        text = hardcopy(self.sid, self.win, scrollback=True)
+        buf = self.view.get_buffer()
+        if text is None:
+            buf.set_text("")
+            self.info.set_text("Couldn't read the output. The session or window may have closed.")
+            return
+        buf.set_text(text)
+        lines = text.count("\n")
+        self.info.set_text(f"{lines} lines (the scrollback keeps the newest lines only)")
+        end = buf.get_end_iter()
+        buf.place_cursor(end)
+        GLib.idle_add(lambda: (self.view.scroll_mark_onscreen(buf.get_insert()), False)[1])
+
+    def find_next(self, *_):
+        query = self.find_entry.get_text()
+        if not query:
+            return
+        buf = self.view.get_buffer()
+        if buf.get_has_selection():
+            start = buf.get_selection_bounds()[1]
+        else:
+            start = buf.get_iter_at_mark(buf.get_insert())
+        flags = Gtk.TextSearchFlags.CASE_INSENSITIVE
+        match = start.forward_search(query, flags, None) or \
+            buf.get_start_iter().forward_search(query, flags, None)
+        if match:
+            buf.select_range(match[0], match[1])
+            self.view.scroll_to_iter(match[0], 0.2, False, 0, 0)
+            self.info.set_text(f"Found '{query}'")
+        else:
+            self.info.set_text(f"'{query}' wasn't found")
+
+    def copy_all(self, *_):
+        buf = self.view.get_buffer()
+        text = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
+        Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(text, -1)
+        self.info.set_text("Copied to the clipboard")
+
+    def save(self, *_):
+        d = Gtk.FileChooserDialog(title="Save output", transient_for=self,
+                                  action=Gtk.FileChooserAction.SAVE)
+        d.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, "_Save", Gtk.ResponseType.OK)
+        d.set_do_overwrite_confirmation(True)
+        d.set_current_folder(HOME)
+        d.set_current_name(f"{safe_name(self.name)}-window{self.win}-{time.strftime('%Y%m%d-%H%M')}.txt")
+        if d.run() == Gtk.ResponseType.OK:
+            path = d.get_filename()
+            buf = self.view.get_buffer()
+            try:
+                with open(path, "w") as f:
+                    f.write(buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False))
+                self.info.set_text(f"Saved to {path}")
+            except OSError as e:
+                self.info.set_text(f"Couldn't save: {e}")
+        d.destroy()
+
+
+# --------------------------------------------------------------- main window
+
+class ScreenManager(Gtk.Window):
+    def __init__(self):
+        super().__init__(title=APP_NAME)
+        self.conf = load_conf()
+        self.sessions = {}
+        self.rows = None
+        self.timer = None
+        self.preview_timer = None
+        self.updating = False
+        self.win_sig = None
+        self.last_preview = None
+        self.history, self.hist_pos = [], 0
+        self.menu = None
+        self.autostart = load_autostart()
+
+        w, h = self.conf.get("window_size", DEFAULTS["window_size"])
+        self.set_default_size(w, h)
+        self.set_icon_name("utilities-terminal")
+        self.connect("delete-event", self.on_close)
+        self.connect("destroy", Gtk.main_quit)
+
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.add(vbox)
+        vbox.pack_start(self.build_toolbar(), False, False, 0)
+
+        self.paned = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL)
+        self.paned.set_position(self.conf.get("pane_position", 250))
+        self.paned.pack1(self.build_list(), True, False)
+        self.paned.pack2(self.build_preview(), True, False)
+        vbox.pack_start(self.paned, True, True, 0)
+
+        self.status = Gtk.Label(xalign=0)
+        self.status.set_margin_start(10)
+        self.status.set_margin_end(10)
+        self.status.set_ellipsize(Pango.EllipsizeMode.END)
+        vbox.pack_start(self.status, False, False, 4)
+
+        self.build_accels()
+        self.show_all()
+        self.refresh()
+        self.restart_timers()
+        self.view.grab_focus()
+
+    # ----- building the window
+
+    def tool(self, bar, icon, label, tip, callback):
+        b = Gtk.ToolButton(icon_name=icon, label=label)
+        b.set_tooltip_text(tip)
+        b.connect("clicked", lambda *_: callback())
+        bar.insert(b, -1)
+        return b
+
+    def build_toolbar(self):
+        bar = Gtk.Toolbar()
+        bar.set_style(Gtk.ToolbarStyle.BOTH)
+        self.tool(bar, "list-add", "New", "Start a new screen session (Ctrl+N)", self.new_session)
+        self.b_attach = self.tool(bar, "utilities-terminal", "Attach",
+                                  "Open the session in a terminal (Enter or double-click)", self.attach)
+        self.b_detach = self.tool(bar, "go-down", "Detach",
+                                  "Detach it from the terminal it's open in; it keeps running", self.detach)
+        self.b_rename = self.tool(bar, "accessories-text-editor", "Rename", "Rename the session (F2)",
+                                  self.rename)
+        self.b_kill = self.tool(bar, "process-stop", "Kill",
+                                "End the session and everything running in it (Delete)", self.kill)
+        bar.insert(Gtk.SeparatorToolItem(), -1)
+        self.b_output = self.tool(bar, "edit-find", "Output",
+                                  "View, search and save the full output of the selected window",
+                                  self.view_output)
+        self.tool(bar, "system-run", "Autostart",
+                  "Choose sessions that start by themselves at login or at boot", self.autostart_manager)
+        self.tool(bar, "folder", "Logs", "Open the folder where logs are saved", self.open_logs)
+        self.tool(bar, "edit-clear", "Clean up", "Remove dead sessions (screen -wipe)", self.wipe)
+        self.tool(bar, "view-refresh", "Refresh", "Refresh the list (F5)", self.refresh)
+        bar.insert(Gtk.SeparatorToolItem(), -1)
+        self.tool(bar, "preferences-system", "Settings", "Terminal, refresh speed, logs and more",
+                  self.preferences)
+        self.tool(bar, "help-about", "About", "About Screen Manager", self.about)
+
+        spacer = Gtk.SeparatorToolItem(draw=False)
+        spacer.set_expand(True)
+        bar.insert(spacer, -1)
+        item = Gtk.ToolItem()
+        self.search = Gtk.SearchEntry(placeholder_text="Filter sessions (Ctrl+F)")
+        self.search.connect("search-changed", lambda *_: self.filter.refilter())
+        item.add(self.search)
+        bar.insert(item, -1)
+        return bar
+
+    def build_list(self):
+        # id, name, pid, status, windows, started, autostart
+        self.store = Gtk.ListStore(str, str, str, str, str, str, str)
+        self.filter = self.store.filter_new()
+        self.filter.set_visible_func(self.row_visible)
+        self.sorted = Gtk.TreeModelSort(model=self.filter)
+        self.sorted.set_sort_column_id(1, Gtk.SortType.ASCENDING)
+        self.view = Gtk.TreeView(model=self.sorted)
+        self.view.set_search_column(1)
+        for title, col in [("Session", 1), ("Status", 3), ("Windows", 4), ("Autostart", 6), ("PID", 2),
+                           ("Started", 5)]:
+            cell = Gtk.CellRendererText()
+            column = Gtk.TreeViewColumn(title, cell, text=col)
+            column.set_sort_column_id(col)
+            column.set_resizable(True)
+            if col == 1:
+                column.set_expand(True)
+                cell.set_property("weight", Pango.Weight.BOLD)
+            if col == 3:
+                column.set_cell_data_func(cell, self.status_cell)
+            self.view.append_column(column)
+        self.view.get_selection().connect("changed", self.on_select)
+        self.view.connect("row-activated", lambda *_: self.attach())
+        self.view.connect("button-press-event", self.on_button)
+        self.view.connect("key-press-event", self.on_list_key)
+
+        self.empty = Gtk.Label()
+        self.empty.set_markup("<big>No screen sessions are running.</big>\n\n"
+                              "Click <b>New</b> to start one.")
+        self.empty.set_justify(Gtk.Justification.CENTER)
+        sw = Gtk.ScrolledWindow()
+        sw.add(self.view)
+        self.list_stack = Gtk.Stack()
+        self.list_stack.add_named(sw, "list")
+        self.list_stack.add_named(self.empty, "empty")
+        return self.list_stack
+
+    def build_preview(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        box.set_border_width(8)
+
+        row = Gtk.Box(spacing=6)
+        row.pack_start(Gtk.Label(label="Window:"), False, False, 0)
+        self.win_combo = Gtk.ComboBoxText()
+        self.win_combo.set_tooltip_text("Each session can hold several windows, like tabs")
+        self.win_combo.connect("changed", self.on_window_changed)
+        row.pack_start(self.win_combo, False, False, 0)
+        self.win_buttons = []
+        for label, tip, cb in [("New window", "Open another window in this session", self.new_window),
+                               ("Rename window", "Change this window's title", self.rename_window),
+                               ("Close window", "Close this window and what's running in it",
+                                self.close_window)]:
+            b = Gtk.Button(label=label)
+            b.set_tooltip_text(tip)
+            b.connect("clicked", lambda *_, c=cb: c())
+            row.pack_start(b, False, False, 0)
+            self.win_buttons.append(b)
+        self.log_toggle = Gtk.ToggleButton(label="Logging")
+        self.log_toggle.set_tooltip_text("Save everything this window prints to a file in the log folder")
+        self.log_toggle.connect("toggled", self.on_log_toggled)
+        row.pack_start(self.log_toggle, False, False, 0)
+        self.win_buttons.append(self.log_toggle)
+        self.live = Gtk.CheckButton(label="Live preview")
+        self.live.set_tooltip_text("Keep updating the preview every second or two")
+        self.live.set_active(bool(self.conf.get("live_preview", True)))
+        self.live.connect("toggled", self.on_live_toggled)
+        row.pack_end(self.live, False, False, 0)
+        box.pack_start(row, False, False, 0)
+
+        sw = Gtk.ScrolledWindow()
+        self.preview = Gtk.TextView(editable=False, cursor_visible=False, monospace=True,
+                                    wrap_mode=Gtk.WrapMode.NONE)
+        self.preview.set_left_margin(6)
+        sw.add(self.preview)
+        box.pack_start(sw, True, True, 0)
+
+        send = Gtk.Box(spacing=6)
+        self.cmd_entry = Gtk.Entry(
+            placeholder_text="Type a command to run in this window, then press Enter (Up/Down for history)")
+        self.cmd_entry.connect("activate", lambda *_: self.send_command())
+        self.cmd_entry.connect("key-press-event", self.on_entry_key)
+        send.pack_start(self.cmd_entry, True, True, 0)
+        self.send_buttons = [self.cmd_entry]
+        for label, tip, cb in [("Send", "Type the command into the window and press Enter",
+                                self.send_command),
+                               ("Enter", "Press Enter in the window", lambda: self.send_raw("\r", "Enter")),
+                               ("Ctrl+C", "Stop the running program (Ctrl+C)",
+                                lambda: self.send_raw("\x03", "Ctrl+C")),
+                               ("Ctrl+D", "Send end-of-input (Ctrl+D); closes a shell at an empty prompt",
+                                lambda: self.send_raw("\x04", "Ctrl+D"))]:
+            b = Gtk.Button(label=label)
+            b.set_tooltip_text(tip)
+            b.connect("clicked", lambda *_, c=cb: c())
+            send.pack_start(b, False, False, 0)
+            self.send_buttons.append(b)
+        box.pack_start(send, False, False, 0)
+
+        self.frame = Gtk.Frame(label=" No session selected ")
+        self.frame.set_margin_start(6)
+        self.frame.set_margin_end(6)
+        self.frame.add(box)
+        return self.frame
+
+    def build_accels(self):
+        group = Gtk.AccelGroup()
+        self.add_accel_group(group)
+
+        def bind(accel, callback):
+            key, mods = Gtk.accelerator_parse(accel)
+            group.connect(key, mods, Gtk.AccelFlags.VISIBLE, lambda *_: (callback(), True)[1])
+
+        bind("<Control>n", self.new_session)
+        bind("F2", self.rename)
+        bind("F5", self.refresh)
+        bind("<Control>r", self.refresh)
+        bind("<Control>f", self.search.grab_focus)
+        bind("<Control>q", self.close)
+        bind("<Control>o", self.view_output)
+        bind("<Control>t", self.new_window)
+
+    # ----- helpers
+
+    def selected(self):
+        model, it = self.view.get_selection().get_selected()
+        if it is None:
+            return None
+        return self.sessions.get(model[it][0])
+
+    def live_selected(self):
+        s = self.selected()
+        return s if s and s.alive else None
+
+    def current_window(self):
+        wid = self.win_combo.get_active_id()
+        return int(wid) if wid is not None else None
+
+    def select_where(self, test):
+        for row in self.view.get_model():
+            if test(row):
+                self.view.get_selection().select_iter(row.iter)
+                self.view.scroll_to_cell(row.path, None, False, 0, 0)
+                return True
+        return False
+
+    def say(self, text):
+        self.status.set_text(text)
+
+    def message(self, kind, title, detail=""):
+        d = Gtk.MessageDialog(transient_for=self, modal=True, message_type=kind,
+                              buttons=Gtk.ButtonsType.OK, text=title)
+        if detail:
+            d.format_secondary_text(detail)
+        d.run()
+        d.destroy()
+
+    def error(self, title, detail=""):
+        self.message(Gtk.MessageType.ERROR, title, detail)
+
+    def confirm(self, title, detail, ok_label):
+        d = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.WARNING,
+                              buttons=Gtk.ButtonsType.NONE, text=title)
+        d.format_secondary_text(detail)
+        d.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, ok_label, Gtk.ResponseType.OK)
+        d.set_default_response(Gtk.ResponseType.CANCEL)
+        ok = d.run() == Gtk.ResponseType.OK
+        d.destroy()
+        return ok
+
+    def ask_text(self, title, prompt, default="", check=None):
+        d, grid = form_dialog(self, title, "_OK")
+        entry = Gtk.Entry(text=default, activates_default=True)
+        entry.set_width_chars(34)
+        grid.attach(Gtk.Label(label=prompt, xalign=0), 0, 0, 1, 1)
+        grid.attach(entry, 0, 1, 1, 1)
+        d.show_all()
+        entry.grab_focus()
+        while True:
+            if d.run() != Gtk.ResponseType.OK:
+                d.destroy()
+                return None
+            value = entry.get_text().strip()
+            problem = check(value) if check else (None if value else "Please type something.")
+            if not problem:
+                d.destroy()
+                return value
+            self.error(problem)
+
+    def check_name(self, name, ignore_pid=None):
+        if not NAME_RE.match(name):
+            return "That name won't work. " + NAME_HELP
+        for s in self.sessions.values():
+            if s.alive and s.name == name and s.pid != ignore_pid:
+                return f"A session called '{name}' is already running. Pick another name."
+        return None
+
+    def run_checked(self, *args, done=None):
+        rc, out = screen(*args)
+        if rc != 0:
+            self.error("screen reported a problem", out or f"Exit code {rc}")
+            return False
+        if done:
+            self.say(done)
+        return True
+
+    def log_dir(self):
+        path = os.path.expanduser(self.conf.get("log_dir") or DEFAULTS["log_dir"])
+        os.makedirs(path, exist_ok=True)
+        return path
+
+    # ----- list
+
+    def row_visible(self, model, it, _data):
+        query = self.search.get_text().strip().lower()
+        return not query or query in (model[it][1] or "").lower()
+
+    def status_cell(self, _col, cell, model, it, _data):
+        status = (model[it][3] or "").lower()
+        if status.startswith(("dead", "remote")):
+            cell.set_property("foreground", "#c62828")
+        elif "attached" in status:
+            cell.set_property("foreground", "#2e7d32")
+        else:
+            cell.set_property("foreground", "#1565c0")
+
+    def refresh(self):
+        prev = self.selected()
+        prev_pid = prev.pid if prev else None
+        sessions = list_sessions()
+        for s in sessions:
+            if s.alive:
+                s.windows = list_windows(s.id)
+        self.sessions = {s.id: s for s in sessions}
+        auto = {e["name"]: WHEN_SHORT.get(e["when"], "") + ("" if e.get("enabled", True) else " (off)")
+                for e in self.autostart}
+        rows = [(s.id, s.name, s.pid, s.status, str(len(s.windows)) if s.alive else "-", s.created,
+                 auto.get(s.name, "")) for s in sessions]
+        if rows != self.rows:
+            self.rows = rows
+            self.store.clear()
+            for r in rows:
+                self.store.append(list(r))
+            if not (prev_pid and self.select_where(lambda row: row[2] == prev_pid)):
+                it = self.view.get_model().get_iter_first()
+                if it:
+                    self.view.get_selection().select_iter(it)
+        self.list_stack.set_visible_child_name("list" if sessions else "empty")
+        self.update_windows()
+        self.update_buttons()
+        attached = sum(1 for s in sessions if s.alive and s.attached)
+        dead = sum(1 for s in sessions if not s.alive)
+        parts = [f"{len(sessions)} session{'s' if len(sessions) != 1 else ''}",
+                 f"{attached} attached", f"{len(sessions) - attached - dead} detached"]
+        if dead:
+            parts.append(f"{dead} dead (Clean up removes them)")
+        self.say(", ".join(parts) + f"   -   updated {time.strftime('%H:%M:%S')}")
+        return True
+
+    def on_select(self, _sel):
+        self.win_sig = None
+        self.last_preview = None
+        self.update_windows()
+        self.update_buttons()
+        s = self.selected()
+        self.frame.set_label(f" {s.name} " if s else " No session selected ")
+        self.update_preview()
+
+    def update_buttons(self):
+        s = self.selected()
+        live = bool(s and s.alive)
+        has_win = live and self.current_window() is not None
+        self.b_attach.set_sensitive(live)
+        self.b_detach.set_sensitive(live and s.attached)
+        self.b_rename.set_sensitive(live)
+        self.b_kill.set_sensitive(bool(s))
+        self.b_output.set_sensitive(has_win)
+        self.win_combo.set_sensitive(live)
+        for b in self.win_buttons:
+            b.set_sensitive(live if b is self.win_buttons[0] else has_win)
+        for w in self.send_buttons:
+            w.set_sensitive(has_win)
+
+    def on_button(self, view, ev):
+        if ev.type != Gdk.EventType.BUTTON_PRESS or ev.button != 3:
+            return False
+        hit = view.get_path_at_pos(int(ev.x), int(ev.y))
+        if hit:
+            view.get_selection().select_path(hit[0])
+        s = self.selected()
+        if not s:
+            return True
+        menu = Gtk.Menu()
+        items = []
+        if s.alive:
+            items += [("Attach", self.attach), ("Attach shared (keep the other terminal too)",
+                                                lambda: self.attach(shared=True))]
+            if s.attached:
+                items.append(("Detach", self.detach))
+            items += [None, ("Rename...", self.rename), ("New window...", self.new_window),
+                      ("View output...", self.view_output),
+                      ("Copy attach command", self.copy_attach),
+                      ("Autostart this session...", lambda: self.autostart_manager(preset=s)), None]
+        items.append(("Kill", self.kill))
+        for item in items:
+            if item is None:
+                menu.append(Gtk.SeparatorMenuItem())
+                continue
+            mi = Gtk.MenuItem(label=item[0])
+            mi.connect("activate", lambda *_, c=item[1]: c())
+            menu.append(mi)
+        menu.show_all()
+        self.menu = menu
+        menu.popup_at_pointer(ev)
+        return True
+
+    def on_list_key(self, _view, ev):
+        if ev.keyval == Gdk.KEY_Delete:
+            self.kill()
+            return True
+        return False
+
+    # ----- windows inside a session
+
+    def update_windows(self):
+        s = self.live_selected()
+        wins = s.windows if s else []
+        sig = (s.id if s else None, [(w["num"], w["title"], w["logging"]) for w in wins])
+        if sig == self.win_sig:
+            return
+        first = self.win_sig is None or self.win_sig[0] != sig[0]
+        self.win_sig = sig
+        current = None if first else self.win_combo.get_active_id()
+        self.updating = True
+        self.win_combo.remove_all()
+        for w in wins:
+            label = f"{w['num']}: {w['title']}" + ("   [logging]" if w["logging"] else "")
+            self.win_combo.append(str(w["num"]), label)
+        if wins:
+            ids = [str(w["num"]) for w in wins]
+            if getattr(self, "want_last_window", False):
+                current = ids[-1]
+                self.want_last_window = False
+            if current not in ids:
+                current = next((str(w["num"]) for w in wins if w["current"]), ids[0])
+            self.win_combo.set_active_id(current)
+        self.sync_log_toggle()
+        self.updating = False
+        self.last_preview = None
+        self.update_preview()
+
+    def window_info(self):
+        s, num = self.live_selected(), self.current_window()
+        if not s or num is None:
+            return None
+        return next((w for w in s.windows if w["num"] == num), None)
+
+    def sync_log_toggle(self):
+        info = self.window_info()
+        was = self.updating
+        self.updating = True
+        self.log_toggle.set_active(bool(info and info["logging"]))
+        self.updating = was
+
+    def on_window_changed(self, _combo):
+        if self.updating:
+            return
+        self.sync_log_toggle()
+        self.update_buttons()
+        self.last_preview = None
+        self.update_preview()
+
+    def new_window(self):
+        s = self.live_selected()
+        if not s:
+            return
+        d, grid = form_dialog(self, f"New window in {s.name}", "_Create")
+        title = Gtk.Entry(activates_default=True, placeholder_text="Optional")
+        cmd = Gtk.Entry(activates_default=True, placeholder_text="Leave empty for a plain shell")
+        folder = Gtk.FileChooserButton(title="Choose a working folder",
+                                       action=Gtk.FileChooserAction.SELECT_FOLDER)
+        folder.set_current_folder(HOME)
+        keep = Gtk.CheckButton(label="Keep the window open after the command finishes")
+        keep.set_active(True)
+        add_row(grid, 0, "Window title:", title)
+        add_row(grid, 1, "Command:", cmd)
+        add_row(grid, 2, "Start in folder:", folder)
+        add_row(grid, 3, None, keep)
+        d.show_all()
+        title.grab_focus()
+        if d.run() != Gtk.ResponseType.OK:
+            d.destroy()
+            return
+        t, c, wd, k = title.get_text().strip(), cmd.get_text().strip(), folder.get_filename(), keep.get_active()
+        d.destroy()
+        if wd:
+            screen("-S", s.id, "-X", "chdir", wd)
+        args = ["-S", s.id, "-X", "screen"]
+        if t:
+            args += ["-t", t]
+        args += program_argv(self.conf, c, k)
+        if self.run_checked(*args, done=f"Opened a new window in {s.name}"):
+            self.want_last_window = True
+            GLib.timeout_add(300, lambda: (self.refresh(), False)[1])
+
+    def rename_window(self):
+        info, s = self.window_info(), self.live_selected()
+        if not info:
+            return
+        new = self.ask_text("Rename window", f"New title for window {info['num']} in {s.name}:",
+                            info["title"])
+        if new:
+            self.run_checked("-S", s.id, "-p", str(info["num"]), "-X", "title", new,
+                             done=f"Window {info['num']} is now called {new}")
+            self.refresh()
+
+    def close_window(self):
+        info, s = self.window_info(), self.live_selected()
+        if not info:
+            return
+        last = len(s.windows) <= 1
+        detail = "Anything running in it will be stopped."
+        if last:
+            detail += " It's the only window, so the whole session will end."
+        if self.confirm(f"Close window {info['num']} ({info['title']})?", detail, "Close window"):
+            self.run_checked("-S", s.id, "-p", str(info["num"]), "-X", "kill",
+                             done=f"Closed window {info['num']} in {s.name}")
+            GLib.timeout_add(300, lambda: (self.refresh(), False)[1])
+
+    def on_log_toggled(self, btn):
+        if self.updating:
+            return
+        info, s = self.window_info(), self.live_selected()
+        if not info:
+            return
+        target = ["-S", s.id, "-p", str(info["num"]), "-X"]
+        if btn.get_active():
+            path = os.path.join(self.log_dir(),
+                                f"{safe_name(s.name)}-window{info['num']}-{time.strftime('%Y%m%d-%H%M%S')}.log")
+            screen(*target, "logfile", path)
+            screen(*target, "logfile", "flush", "2")
+            if self.run_checked(*target, "log", "on", done=f"Logging window {info['num']} to {path}"):
+                info["logging"] = True
+        else:
+            if self.run_checked(*target, "log", "off", done=f"Stopped logging window {info['num']}"):
+                info["logging"] = False
+        GLib.timeout_add(300, lambda: (self.refresh(), False)[1])
+
+    # ----- preview and sending input
+
+    def update_preview(self):
+        s = self.selected()
+        if not s:
+            text = "Select a session to see what's on its screen."
+        elif not s.alive:
+            text = "This session is dead (its program crashed or the computer restarted).\n" \
+                   "Click Clean up to remove it."
+        elif self.current_window() is None:
+            text = "This session has no windows."
+        else:
+            text = hardcopy(s.id, self.current_window())
+            if text is None:
+                text = "(Couldn't read this window's screen.)"
+        if text != self.last_preview:
+            self.last_preview = text
+            buf = self.preview.get_buffer()
+            buf.set_text(text)
+            buf.place_cursor(buf.get_end_iter())
+            GLib.idle_add(lambda: (self.preview.scroll_mark_onscreen(buf.get_insert()), False)[1])
+        return True
+
+    def preview_tick(self):
+        if self.live.get_active() and self.get_visible() and self.live_selected():
+            self.update_preview()
+        return True
+
+    def on_live_toggled(self, btn):
+        self.conf["live_preview"] = btn.get_active()
+        save_conf(self.conf)
+        self.restart_timers()
+
+    def restart_timers(self):
+        for t in (self.timer, self.preview_timer):
+            if t:
+                GLib.source_remove(t)
+        self.timer = GLib.timeout_add_seconds(max(1, int(self.conf.get("refresh_seconds", 3))),
+                                              self.refresh)
+        self.preview_timer = GLib.timeout_add(1500, self.preview_tick) if self.live.get_active() else None
+
+    def send_command(self):
+        s, num = self.live_selected(), self.current_window()
+        text = self.cmd_entry.get_text()
+        if not s or num is None or not text:
+            return
+        rc, out = stuff(s.id, num, text + "\r")
+        if rc != 0:
+            self.error("screen reported a problem", out or f"Exit code {rc}")
+        else:
+            self.say(f"Sent to {s.name}, window {num}: {text}")
+            if not self.history or self.history[-1] != text:
+                self.history.append(text)
+            self.hist_pos = len(self.history)
+            self.cmd_entry.set_text("")
+            GLib.timeout_add(500, lambda: (self.update_preview(), False)[1])
+
+    def send_raw(self, chars, name):
+        s, num = self.live_selected(), self.current_window()
+        if not s or num is None:
+            return
+        if self.run_checked("-S", s.id, "-p", str(num), "-X", "stuff", chars,
+                            done=f"Sent {name} to {s.name}, window {num}"):
+            GLib.timeout_add(400, lambda: (self.update_preview(), False)[1])
+
+    def on_entry_key(self, entry, ev):
+        if ev.keyval not in (Gdk.KEY_Up, Gdk.KEY_Down) or not self.history:
+            return False
+        step = -1 if ev.keyval == Gdk.KEY_Up else 1
+        self.hist_pos = max(0, min(len(self.history), self.hist_pos + step))
+        entry.set_text(self.history[self.hist_pos] if self.hist_pos < len(self.history) else "")
+        entry.set_position(-1)
+        return True
+
+    # ----- session actions
+
+    def session_form(self, parent, title, ok_label, spec, check, autostart_only=False):
+        """Dialog for a session's settings. Returns (spec, attach_now) or None."""
+        d, grid = form_dialog(parent, title, ok_label)
+        name = Gtk.Entry(text=spec["name"], activates_default=True)
+        cmd = Gtk.Entry(text=spec["command"], activates_default=True,
+                        placeholder_text="Leave empty for a plain shell")
+        wtitle = Gtk.Entry(text=spec["title"], activates_default=True, placeholder_text="Optional")
+        folder = Gtk.FileChooserButton(title="Choose a working folder",
+                                       action=Gtk.FileChooserAction.SELECT_FOLDER)
+        start_dir = os.path.expanduser(spec.get("folder") or HOME)
+        folder.set_current_folder(start_dir if os.path.isdir(start_dir) else HOME)
+        lines = Gtk.SpinButton.new_with_range(100, 1000000, 1000)
+        lines.set_value(int(spec.get("scrollback") or 5000))
+        when = Gtk.ComboBoxText()
+        for key, label in WHEN:
+            if not (autostart_only and key == "never"):
+                when.append(key, label)
+        if not when.set_active_id(spec.get("when", "never")):
+            when.set_active(0)
+        delay = Gtk.SpinButton.new_with_range(0, 600, 5)
+        delay.set_value(int(spec.get("delay") or 0))
+        keep = Gtk.CheckButton(label="Keep the window open after the command finishes")
+        keep.set_active(bool(spec.get("keep", True)))
+        log = Gtk.CheckButton(label="Save everything it prints to a log file")
+        log.set_active(bool(spec.get("log")))
+        multi = Gtk.CheckButton(label="Allow other users to join (multiuser mode)")
+        multi.set_active(bool(spec.get("multi")))
+        attach = Gtk.CheckButton(label="Open it in a terminal now")
+        add_row(grid, 0, "Session name:", name, NAME_HELP)
+        add_row(grid, 1, "Command to run:", cmd,
+                "For example: python3 server.py   or   ./civ4.sh   or   top")
+        add_row(grid, 2, "Window title:", wtitle)
+        add_row(grid, 3, "Start in folder:", folder)
+        add_row(grid, 4, "Scrollback lines:", lines, "How many old lines of output to remember")
+        add_row(grid, 5, "Start automatically:", when,
+                "When I log in: after you log in to the desktop.\n"
+                "When the computer starts: at boot, even before anyone logs in "
+                "(turn on boot start in the Autostart window).")
+        add_row(grid, 6, "Wait before starting (s):", delay,
+                "Useful when the command needs the network or a drive to be ready first")
+        add_row(grid, 7, None, keep)
+        add_row(grid, 8, None, log)
+        add_row(grid, 9, None, multi)
+        if not autostart_only:
+            add_row(grid, 10, None, attach)
+
+        def update(*_):
+            delay.set_sensitive(when.get_active_id() != "never")
+        when.connect("changed", update)
+        update()
+        d.show_all()
+        name.grab_focus()
+        while True:
+            if d.run() != Gtk.ResponseType.OK:
+                d.destroy()
+                return None
+            nm = name.get_text().strip()
+            problem = check(nm)
+            if not problem:
+                break
+            self.error(problem)
+        result = new_spec(name=nm, command=cmd.get_text().strip(), title=wtitle.get_text().strip(),
+                          folder=folder.get_filename() or HOME, scrollback=int(lines.get_value()),
+                          keep=keep.get_active(), log=log.get_active(), multi=multi.get_active(),
+                          when=when.get_active_id() or "never", delay=int(delay.get_value()),
+                          enabled=spec.get("enabled", True))
+        now = attach.get_active() and not autostart_only
+        d.destroy()
+        return result, now
+
+    def store_autostart(self, entries, parent=None):
+        """Save the autostart list and update the login/boot hooks."""
+        save_autostart(entries)
+        self.autostart = [new_spec(**e) for e in entries]
+        problems = sync_autostart(self.autostart)
+        if problems:
+            self.error("Autostart was saved, but there was a problem", "\n".join(problems))
+        self.rows = None
+        self.refresh()
+        return not problems
+
+    def new_session(self):
+        n = 1
+        while any(s.name == f"session{n}" for s in self.sessions.values()):
+            n += 1
+        res = self.session_form(self, "New screen session", "_Create",
+                                new_spec(name=f"session{n}", scrollback=self.conf.get("scrollback", 5000)),
+                                check=self.check_name)
+        if not res:
+            return
+        spec, attach_now = res
+        if spec["when"] != "never":
+            entries = [e for e in self.autostart if e["name"] != spec["name"]] + [spec]
+            self.store_autostart(entries)
+        ok, msg = start_session(spec, self.conf)
+        if not ok:
+            self.error("The session couldn't be started", msg)
+            return
+        time.sleep(0.25)
+        self.refresh()
+        sess = next((s for s in self.sessions.values() if s.name == spec["name"] and s.alive), None)
+        if not sess:
+            self.say(f"Session {spec['name']} started and already finished (its command ended).")
+            return
+        self.select_where(lambda row: row[0] == sess.id)
+        extra = f" It will also start {WHEN_LABEL[spec['when']].lower()}." if spec["when"] != "never" else ""
+        self.say(msg + "." + extra)
+        if attach_now:
+            self.attach()
+
+    def attach(self, shared=False):
+        s = self.live_selected()
+        if not s:
+            return
+        if s.attached and not shared:
+            d = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION,
+                                  buttons=Gtk.ButtonsType.NONE,
+                                  text=f"{s.name} is already open in another terminal")
+            d.format_secondary_text("Move it here (the other terminal lets go of it), or share it so "
+                                    "both terminals show the same session?")
+            d.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, "_Share", 2, "_Move here", 1)
+            d.set_default_response(1)
+            r = d.run()
+            d.destroy()
+            if r == 2:
+                shared = True
+            elif r != 1:
+                return
+        argv = ["screen", "-x", s.id] if shared else ["screen", "-d", "-r", s.id]
+        try:
+            launch(terminal_command(self.conf, f"screen: {s.name}", argv))
+        except (RuntimeError, OSError) as e:
+            self.error("Couldn't open a terminal", str(e))
+            return
+        self.say(f"Opened {s.name} in a terminal. Press Ctrl+A then D there to detach.")
+        GLib.timeout_add(1200, lambda: (self.refresh(), False)[1])
+
+    def detach(self):
+        s = self.live_selected()
+        if s and s.attached and self.run_checked("-d", s.id, done=f"Detached {s.name}; it keeps running"):
+            GLib.timeout_add(300, lambda: (self.refresh(), False)[1])
+
+    def rename(self):
+        s = self.live_selected()
+        if not s:
+            return
+        new = self.ask_text("Rename session", f"New name for '{s.name}':", s.name,
+                            check=lambda v: None if v == s.name else self.check_name(v, s.pid))
+        if new and new != s.name:
+            if self.run_checked("-S", s.id, "-X", "sessionname", new,
+                                done=f"Renamed {s.name} to {new}"):
+                time.sleep(0.2)
+                self.refresh()
+
+    def kill(self):
+        s = self.selected()
+        if not s:
+            return
+        if not s.alive:
+            screen("-wipe", s.id)
+            self.say(f"Removed dead session {s.name}")
+            self.refresh()
+            return
+        if self.conf.get("confirm_kill", True) and not self.confirm(
+                f"Kill session {s.name}?",
+                f"This stops everything running in its {len(s.windows) or 1} window(s). "
+                "To leave it running in the background, use Detach instead.", "_Kill"):
+            return
+        if self.run_checked("-S", s.id, "-X", "quit", done=f"Killed session {s.name}"):
+            time.sleep(0.2)
+            self.refresh()
+
+    def wipe(self):
+        _, out = screen("-wipe")
+        removed = out.count("removed")
+        self.say(f"Cleaned up {removed} dead session(s)" if removed else "There were no dead sessions to clean up")
+        self.refresh()
+
+    def copy_attach(self):
+        s = self.live_selected()
+        if s:
+            Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(f"screen -d -r {s.id}", -1)
+            self.say(f"Copied: screen -d -r {s.id}")
+
+    def view_output(self):
+        s, num = self.live_selected(), self.current_window()
+        if s and num is not None:
+            OutputViewer(self, s, num)
+
+    def open_logs(self):
+        try:
+            launch(["xdg-open", self.log_dir()])
+        except OSError as e:
+            self.error("Couldn't open the log folder", str(e))
+
+    # ----- autostart window
+
+    def autostart_manager(self, preset=None):
+        entries = [new_spec(**e) for e in self.autostart]
+        d = Gtk.Dialog(title="Autostart", transient_for=self, modal=True)
+        d.add_buttons("_Close", Gtk.ResponseType.CLOSE)
+        d.set_default_size(820, 470)
+        d.set_position(Gtk.WindowPosition.CENTER_ON_PARENT)
+        box = d.get_content_area()
+        box.set_border_width(12)
+        box.set_spacing(8)
+        intro = Gtk.Label(xalign=0)
+        intro.set_line_wrap(True)
+        intro.set_markup(
+            "These sessions start by themselves. <b>When I log in</b> starts them after you log in "
+            "to the desktop. <b>When the computer starts</b> starts them at boot, even before anyone "
+            "logs in, once boot start is turned on below. A session that's already running "
+            "isn't started twice.")
+        box.pack_start(intro, False, False, 0)
+
+        store = Gtk.ListStore(bool, str, str, str, str, str)  # on, name, when, command, folder, delay
+        view = Gtk.TreeView(model=store)
+        toggle = Gtk.CellRendererToggle()
+        view.append_column(Gtk.TreeViewColumn("On", toggle, active=0))
+        for title, col in [("Session", 1), ("Starts", 2), ("Command", 3), ("Folder", 4), ("Wait", 5)]:
+            cell = Gtk.CellRendererText()
+            if col in (3, 4):
+                cell.set_property("ellipsize", Pango.EllipsizeMode.END)
+            column = Gtk.TreeViewColumn(title, cell, text=col)
+            column.set_resizable(True)
+            column.set_expand(col == 3)
+            view.append_column(column)
+        sw = Gtk.ScrolledWindow()
+        sw.set_vexpand(True)
+        sw.add(view)
+        box.pack_start(sw, True, True, 0)
+
+        buttons = Gtk.Box(spacing=6)
+        box.pack_start(buttons, False, False, 0)
+        boot_row = Gtk.Box(spacing=8)
+        boot_label = Gtk.Label(xalign=0)
+        boot_label.set_line_wrap(True)
+        boot_btn = Gtk.Button()
+        boot_row.pack_start(boot_label, True, True, 0)
+        boot_row.pack_end(boot_btn, False, False, 0)
+        box.pack_start(Gtk.Separator(), False, False, 4)
+        box.pack_start(boot_row, False, False, 0)
+        info = Gtk.Label(xalign=0)
+        info.set_ellipsize(Pango.EllipsizeMode.END)
+        box.pack_start(info, False, False, 0)
+
+        def fill():
+            store.clear()
+            for e in entries:
+                store.append([e["enabled"], e["name"], WHEN_LABEL.get(e["when"], e["when"]),
+                              e["command"] or "(plain shell)", e["folder"].replace(HOME, "~", 1),
+                              f"{e['delay']} s" if e["delay"] else ""])
+
+        def update_boot():
+            on = linger_enabled()
+            has_boot = any(e["when"] == "boot" and e["enabled"] for e in entries)
+            if on:
+                boot_label.set_markup("<b>Boot start is on.</b> \"When the computer starts\" sessions "
+                                      "run at boot, even if nobody logs in.")
+                boot_btn.set_label("Turn off boot start")
+            else:
+                boot_label.set_markup("<b>Boot start is off.</b> \"When the computer starts\" sessions "
+                                      "wait until you log in. Turning it on needs the root password once."
+                                      + ("" if has_boot else " (You have no boot sessions yet.)"))
+                boot_btn.set_label("Turn on boot start...")
+
+        def selected_index():
+            model, it = view.get_selection().get_selected()
+            return model.get_path(it)[0] if it else None
+
+        def commit(msg):
+            ok = self.store_autostart(entries, d)
+            fill()
+            update_boot()
+            info.set_text(msg if ok else "Saved, with a problem (see the message).")
+
+        def dup_check(original=None):
+            def check(name):
+                if not NAME_RE.match(name):
+                    return "That name won't work. " + NAME_HELP
+                if any(e["name"] == name for e in entries if e["name"] != original):
+                    return f"There's already an autostart session called '{name}'."
+                return None
+            return check
+
+        def add(_btn=None, base=None):
+            spec = base or new_spec(when="login", scrollback=self.conf.get("scrollback", 5000))
+            if spec["when"] == "never":
+                spec["when"] = "login"
+            res = self.session_form(d, "Add autostart session", "_Add", spec,
+                                    check=dup_check(), autostart_only=True)
+            if res:
+                entries.append(res[0])
+                commit(f"Added {res[0]['name']}. It will start {WHEN_LABEL[res[0]['when']].lower()}.")
+
+        def edit(*_):
+            i = selected_index()
+            if i is None:
+                return
+            res = self.session_form(d, f"Edit {entries[i]['name']}", "_Save", entries[i],
+                                    check=dup_check(entries[i]["name"]), autostart_only=True)
+            if res:
+                entries[i] = res[0]
+                commit(f"Saved {res[0]['name']}. Changes apply the next time it starts.")
+
+        def remove(*_):
+            i = selected_index()
+            if i is None:
+                return
+            name = entries[i]["name"]
+            if self.confirm(f"Stop starting {name} automatically?",
+                            "If it's running now, it keeps running.", "_Remove"):
+                del entries[i]
+                commit(f"{name} won't start automatically any more.")
+
+        def toggled(_cell, path):
+            i = int(path)
+            entries[i]["enabled"] = not entries[i]["enabled"]
+            commit(f"{entries[i]['name']} autostart turned {'on' if entries[i]['enabled'] else 'off'}.")
+
+        def start(which):
+            running = {x.name for x in list_sessions() if x.alive}
+            done, skipped, failed = [], [], []
+            for e in which:
+                if e["name"] in running:
+                    skipped.append(e["name"])
+                    continue
+                ok, msg = start_session(e, self.conf)
+                (done if ok else failed).append(e["name"] if ok else f"{e['name']} ({msg})")
+            parts = []
+            if done:
+                parts.append("Started " + ", ".join(done))
+            if skipped:
+                parts.append("already running: " + ", ".join(skipped))
+            if failed:
+                parts.append("failed: " + ", ".join(failed))
+            info.set_text("; ".join(parts) or "Nothing to start.")
+            time.sleep(0.25)
+            self.refresh()
+
+        def start_selected(*_):
+            i = selected_index()
+            if i is not None:
+                start([entries[i]])
+
+        def show_log(*_):
+            if os.path.exists(AUTOSTART_LOG):
+                launch(["xdg-open", AUTOSTART_LOG])
+            else:
+                info.set_text("Nothing has been started automatically yet, so there's no log.")
+
+        def boot_clicked(*_):
+            self.set_linger(d, not linger_enabled())
+            update_boot()
+
+        for label, tip, cb in [
+                ("Add...", "Add a session to start automatically", add),
+                ("Edit...", "Change the selected session's settings", edit),
+                ("Remove", "Stop starting the selected session automatically", remove),
+                ("Start now", "Start the selected session now (if it isn't running)", start_selected),
+                ("Start all now", "Start every enabled session that isn't running",
+                 lambda *_: start([e for e in entries if e["enabled"]])),
+                ("View log", "See what happened at the last logins and boots", show_log)]:
+            b = Gtk.Button(label=label)
+            b.set_tooltip_text(tip)
+            b.connect("clicked", cb)
+            buttons.pack_start(b, False, False, 0)
+        toggle.connect("toggled", toggled)
+        view.connect("row-activated", edit)
+        boot_btn.connect("clicked", boot_clicked)
+
+        fill()
+        update_boot()
+        d.show_all()
+        if preset is not None:
+            existing = next((i for i, e in enumerate(entries) if e["name"] == preset.name), None)
+            if existing is not None:
+                view.get_selection().select_path(Gtk.TreePath(existing))
+                GLib.idle_add(lambda: (edit(), False)[1])
+            else:
+                base = guess_spec(preset, self.conf)
+                base["when"] = "login"
+                GLib.idle_add(lambda: (add(base=base), False)[1])
+        d.run()
+        d.destroy()
+
+    def set_linger(self, parent, on):
+        """Turn boot start (systemd lingering) on or off. Needs root."""
+        user = getpass.getuser()
+        action = "enable-linger" if on else "disable-linger"
+        if shutil.which("pkexec"):
+            try:
+                p = subprocess.run(["pkexec", "loginctl", action, user], capture_output=True,
+                                   text=True, timeout=180)
+                if p.returncode == 0:
+                    time.sleep(0.3)
+                    self.say(f"Boot start turned {'on' if on else 'off'}")
+                    return
+            except (OSError, subprocess.SubprocessError):
+                pass
+        command = f"su -c 'loginctl {action} {user}'"
+        d = Gtk.MessageDialog(transient_for=parent, modal=True, message_type=Gtk.MessageType.INFO,
+                              buttons=Gtk.ButtonsType.NONE,
+                              text=f"Turn {'on' if on else 'off'} boot start as root")
+        d.format_secondary_text("Run this in a terminal. It asks for the root password:\n\n"
+                                f"    {command}\n\nThen come back to this window.")
+        d.add_buttons("Open a terminal", 1, "Copy command", 2, "_Close", Gtk.ResponseType.CLOSE)
+        r = d.run()
+        d.destroy()
+        if r == 1:
+            script = (f"echo 'Running: {command}'; {command} && echo 'Done.' || echo 'That did not work.'; "
+                      "echo; printf 'Press Enter to close. '; read x")
+            try:
+                launch(terminal_command(self.conf, "Boot start", ["sh", "-c", script]))
+            except (RuntimeError, OSError) as e:
+                self.error("Couldn't open a terminal", str(e))
+        elif r == 2:
+            Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(command, -1)
+            self.say(f"Copied: {command}")
+
+    # ----- settings and about
+
+    def preferences(self):
+        d, grid = form_dialog(self, "Settings", "_Save")
+        term = Gtk.ComboBoxText()
+        term.append("auto", "Automatic")
+        for t in TERMINALS:
+            if shutil.which(t):
+                term.append(t, t)
+        if not term.set_active_id(self.conf.get("terminal", "auto")):
+            term.set_active_id("auto")
+        refresh = Gtk.SpinButton.new_with_range(1, 60, 1)
+        refresh.set_value(int(self.conf.get("refresh_seconds", 3)))
+        lines = Gtk.SpinButton.new_with_range(100, 1000000, 1000)
+        lines.set_value(int(self.conf.get("scrollback", 5000)))
+        logdir = Gtk.FileChooserButton(title="Choose the log folder",
+                                       action=Gtk.FileChooserAction.SELECT_FOLDER)
+        logdir.set_current_folder(self.log_dir())
+        shell = Gtk.Entry(text=self.conf.get("shell", DEFAULTS["shell"]))
+        confirm = Gtk.CheckButton(label="Ask before killing a session")
+        confirm.set_active(bool(self.conf.get("confirm_kill", True)))
+        add_row(grid, 0, "Terminal for attaching:", term)
+        add_row(grid, 1, "Refresh every (seconds):", refresh)
+        add_row(grid, 2, "Default scrollback lines:", lines)
+        add_row(grid, 3, "Log folder:", logdir)
+        add_row(grid, 4, "Shell for commands:", shell, "Used to run commands and to keep windows open")
+        add_row(grid, 5, None, confirm)
+        d.show_all()
+        if d.run() == Gtk.ResponseType.OK:
+            self.conf.update(terminal=term.get_active_id() or "auto",
+                             refresh_seconds=int(refresh.get_value()),
+                             scrollback=int(lines.get_value()),
+                             log_dir=logdir.get_filename() or self.conf["log_dir"],
+                             shell=shell.get_text().strip() or DEFAULTS["shell"],
+                             confirm_kill=confirm.get_active())
+            save_conf(self.conf)
+            self.restart_timers()
+            self.say("Settings saved")
+        d.destroy()
+
+    def about(self):
+        d = Gtk.AboutDialog(transient_for=self, modal=True, program_name=APP_NAME, version=VERSION,
+                            logo_icon_name="utilities-terminal",
+                            comments="Create, rename, attach and control GNU screen sessions.\n\n"
+                                     "Inside an attached session: Ctrl+A then D detaches,\n"
+                                     "Ctrl+A then C opens a window, Ctrl+A then N/P switches.")
+        d.run()
+        d.destroy()
+
+    def on_close(self, *_):
+        self.conf["window_size"] = list(self.get_size())
+        self.conf["pane_position"] = self.paned.get_position()
+        save_conf(self.conf)
+        return False
+
+
+def main():
+    args = sys.argv[1:]
+    if "--autostart" in args:
+        i = args.index("--autostart")
+        mode = args[i + 1] if i + 1 < len(args) and args[i + 1] in ("login", "boot", "all") else "login"
+        if not shutil.which("screen"):
+            autostart_log(mode, "FAILED - GNU screen is not installed")
+            return 1
+        return run_autostart(mode)
+    if "--version" in sys.argv[1:]:
+        print(f"{APP_NAME} {VERSION}")
+        return 0
+    if "-h" in sys.argv[1:] or "--help" in sys.argv[1:]:
+        print(__doc__ or "screen-manager: a GTK program for GNU screen sessions.\n"
+              "Run it with no options to open the window.")
+        return 0
+    if not Gtk.init_check()[0]:
+        print("screen-manager: can't open a window (no graphical display found).", file=sys.stderr)
+        return 1
+    if not shutil.which("screen"):
+        d = Gtk.MessageDialog(message_type=Gtk.MessageType.ERROR, buttons=Gtk.ButtonsType.OK,
+                              text="GNU screen isn't installed")
+        d.format_secondary_text("Install it with:  su -c 'apt install screen'")
+        d.run()
+        return 1
+    try:
+        entries = load_autostart()
+        if autostart_hooks_stale(entries):
+            sync_autostart(entries)
+    except Exception as e:  # never block the window over this
+        print(f"screen-manager: couldn't update autostart: {e}", file=sys.stderr)
+    ScreenManager()
+    Gtk.main()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
