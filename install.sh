@@ -25,16 +25,19 @@ fi
 
 missing=()
 command -v screen >/dev/null || missing+=(screen)
-python3 -c 'import gi; gi.require_version("Gtk","3.0"); from gi.repository import Gtk' 2>/dev/null \
-  || missing+=(python3-gi gir1.2-gtk-3.0)
 if (( ${#missing[@]} )); then
   echo "Missing packages: ${missing[*]}"
   echo "Install them as root with:  su -c 'apt install ${missing[*]}'"
+  echo "(On a seedbox without root, ask your provider: most have screen already.)"
   exit 1
 fi
+HAVE_GTK=1
+python3 -c 'import gi; gi.require_version("Gtk","3.0"); from gi.repository import Gtk' 2>/dev/null || HAVE_GTK=0
 
-mkdir -p "$BIN" "$APPS"
+mkdir -p "$BIN"
 install -m 755 "$HERE/screen-manager" "$BIN/screen-manager"
+if (( HAVE_GTK )); then
+mkdir -p "$APPS"
 cat > "$DESKTOP" <<EOF
 [Desktop Entry]
 Type=Application
@@ -48,8 +51,14 @@ Categories=System;Utility;
 Keywords=screen;terminal;session;detach;
 EOF
 command -v update-desktop-database >/dev/null && update-desktop-database "$APPS" 2>/dev/null || true
+fi
 
 echo "Installed Screen Manager."
-echo "  Menu:     Applications > System Tools > Screen Manager"
-echo "  Command:  screen-manager"
+if (( HAVE_GTK )); then
+  echo "  Menu:     Applications > System Tools > Screen Manager"
+  echo "  Command:  screen-manager          (screen-manager --tui for the terminal version)"
+else
+  echo "  Command:  screen-manager --tui    (terminal version; GTK isn't installed here)"
+  echo "  For the desktop window too:  su -c 'apt install python3-gi gir1.2-gtk-3.0'"
+fi
 case ":$PATH:" in *":$BIN:"*) ;; *) echo "  (Add $BIN to your PATH to run it by name, or use $BIN/screen-manager)";; esac

@@ -1,18 +1,25 @@
 #!/usr/bin/env python3
-# Screen Manager - a small GTK 3 desktop program for GNU screen sessions.
+# Screen Manager - a small program for GNU screen sessions, with a GTK 3
+# desktop window and a terminal (curses) interface.
 #
 # Create, rename, attach, detach and kill screen sessions, manage the windows
 # inside them, send commands, watch their screens live and save their output,
-# all without memorising screen's keyboard shortcuts.
+# all without memorising screen's keyboard shortcuts. It works with the
+# sessions on this computer or on a server you reach over SSH, such as a
+# seedbox.
 #
-# Run:  screen-manager                    open the window
+# Run:  screen-manager                    open the window (or the terminal
+#                                         interface when there's no desktop)
+#       screen-manager --tui              use the terminal interface
+#       screen-manager --host user@server manage the sessions on a server over SSH
 #       screen-manager --autostart login  start the "when I log in" sessions
 #       screen-manager --autostart boot   start the "when the computer starts" sessions
 #       screen-manager --autostart all    start every enabled autostart session now
 #       screen-manager --version
 #
-# Needs: python3, python3-gi, gir1.2-gtk-3.0 and screen
-#        (all on Debian: su -c 'apt install screen python3-gi gir1.2-gtk-3.0')
+# Needs: python3 and screen. The desktop window also needs python3-gi and
+#        gir1.2-gtk-3.0; managing a server needs ssh.
+#        (all on Debian: su -c 'apt install screen python3-gi gir1.2-gtk-3.0 openssh-client')
 
 import getpass
 import json
@@ -25,14 +32,30 @@ import sys
 import tempfile
 import time
 
-import gi
+try:
+    import curses
+except ImportError:  # Python built without curses
+    curses = None
 
-gi.require_version("Gtk", "3.0")
-gi.require_version("Gdk", "3.0")
-from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
+try:
+    import gi
+
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
+    from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
+    HAVE_GTK = True
+except (ImportError, ValueError):
+    # No GTK (for example on a server): only the terminal interface works.
+    # This stand-in lets the window classes below be defined anyway.
+    HAVE_GTK = False
+
+    class Gtk:  # noqa: N801
+        Window = object
+
+    Gdk = GLib = Pango = None
 
 APP_NAME = "Screen Manager"
-VERSION = "1.1.1"
+VERSION = "1.2.0~beta1"
 HOME = os.path.expanduser("~")
 CONF_PATH = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"),
                          "screen-manager.json")
@@ -76,18 +99,203 @@ def save_conf(conf):
         pass
 
 
+# -------------------------------------------------------- where screen runs
+
+CACHE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache"),
+                         "screen-manager")
+# Server names: user@host, a name from ~/.ssh/config, or [ipv6]:port style
+# addresses. Never starting with "-", so a name can't be read as an ssh option.
+HOST_RE = re.compile(r"^[A-Za-z0-9_.@%+\[\]:][A-Za-z0-9_.@%+\[\]:-]*$")
+HOST_HELP = "Type user@server or user@server:port, or a Host name from ~/.ssh/config (no spaces)."
+
+
+def split_host(host):
+    """'user@server:port' -> ('user@server', 'port'). Plain names and bare
+    IPv6 addresses come back unchanged with no port; '[::1]:2222' works too."""
+    m = re.match(r"^(.*?)\[([0-9A-Fa-f:.%]+)\](?::(\d+))?$", host)
+    if m:
+        return m.group(1) + m.group(2), m.group(3)
+    m = re.match(r"^([^:]+):(\d+)$", host)
+    if m:
+        return m.group(1), m.group(2)
+    return host, None
+
+
+def ssh_control_dir():
+    """Folder for the shared SSH connection sockets (only you can read it)."""
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    path = os.path.join(runtime, "screen-manager-ssh") if runtime else os.path.join(CACHE_DIR, "ssh")
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    return path
+
+
+class Target:
+    """Where screen runs: this computer, or a server reached over SSH.
+
+    For a server, every screen command goes through one shared SSH connection
+    (ControlMaster), so after the first login the commands are quick and
+    don't ask for the password again."""
+
+    def __init__(self, host=None):
+        self.host = (host or "").strip() or None
+        self.home = None if self.host else HOME
+        self.shell = None
+        self.last_error = None
+
+    @property
+    def remote(self):
+        return self.host is not None
+
+    @property
+    def label(self):
+        return self.host or "this computer"
+
+    def ssh_base(self, batch=True, tty=False):
+        opts = ["ssh", "-o", "ControlMaster=auto",
+                "-o", "ControlPath=" + os.path.join(ssh_control_dir(), "%C"),
+                "-o", "ControlPersist=1h", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=20"]
+        if batch:
+            opts += ["-o", "BatchMode=yes"]
+        opts.append("-t" if tty else "-T")
+        name, port = split_host(self.host)
+        if port:
+            opts += ["-p", port]
+        return opts + ["--", name]
+
+    def ssh_command(self):
+        """How to type this server for ssh in a terminal, e.g. ssh -p 2222 user@server."""
+        name, port = split_host(self.host)
+        return "ssh -t " + (f"-p {port} " if port else "") + shlex.quote(name)
+
+    def quote_path(self, path):
+        """Quote a folder for the server's shell, keeping a leading ~ working."""
+        if path == "~" or path.startswith("~/"):
+            return '"$HOME"' + (shlex.quote(path[1:]) if len(path) > 1 else "")
+        return shlex.quote(path)
+
+    def expand(self, path):
+        if not self.remote:
+            return os.path.expanduser(path)
+        if self.home and (path == "~" or path.startswith("~/")):
+            return self.home + path[1:]
+        return path
+
+    def script_argv(self, script):
+        """Run a POSIX shell script on the target (sh -c, whatever the login shell is)."""
+        if not self.remote:
+            return ["sh", "-c", script]
+        return self.ssh_base() + ["sh -c " + shlex.quote(script)]
+
+    def run(self, argv, timeout=5, cwd=None):
+        """Run a command on the target. Returns (exit code, combined output)."""
+        if self.remote:
+            script = "exec " + shlex.join(argv)
+            if cwd:
+                script = f"cd {self.quote_path(cwd)} 2>/dev/null || cd; " + script
+            return self.run_script(script, timeout)
+        try:
+            p = subprocess.run(argv, capture_output=True, text=True, errors="replace",
+                               timeout=timeout, cwd=cwd)
+            return p.returncode, (p.stdout + p.stderr).strip()
+        except subprocess.TimeoutExpired:
+            return 124, f"{argv[0]} did not respond in time."
+        except FileNotFoundError:
+            return 127, ("GNU screen is not installed." if argv[0] == "screen"
+                         else f"{argv[0]} is not installed.")
+
+    def run_script(self, script, timeout=5, keep_output=False):
+        """Run a shell script on the target. Returns (exit code, output)."""
+        try:
+            p = subprocess.run(self.script_argv(script), capture_output=True, text=True,
+                               errors="replace", timeout=timeout + (15 if self.remote else 0),
+                               stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            self.last_error = f"{self.label} did not answer in time." if self.remote else None
+            return 124, f"{self.label} did not respond in time."
+        except FileNotFoundError:
+            return 127, "ssh is not installed (openssh-client)." if self.remote else "sh is missing."
+        out = p.stdout if keep_output else (p.stdout + p.stderr).strip()
+        if self.remote:
+            if p.returncode == 255:
+                self.last_error = p.stderr.strip().splitlines()[-1] if p.stderr.strip() \
+                    else f"Lost the connection to {self.host}."
+                return 255, self.last_error
+            self.last_error = None
+        return p.returncode, out
+
+    def probe(self):
+        """Check the connection and that screen is installed.
+        Returns (state, message): state is "ok", "login" (needs a password or
+        key) or "error"."""
+        if not self.remote:
+            return ("ok", "") if shutil.which("screen") else ("error", "GNU screen is not installed.")
+        rc, out = self.run_script('echo "$HOME"; echo "${SHELL:-/bin/sh}"; '
+                                  'command -v screen >/dev/null 2>&1 && echo yes || echo no', timeout=10)
+        if rc == 255:
+            fatal = ("could not resolve", "name or service not known", "connection refused",
+                     "no route to host", "network is unreachable", "connection timed out",
+                     "operation timed out", "bad port", "bad configuration")
+            if any(f in out.lower() for f in fatal):
+                return "error", out
+            return "login", out
+        lines = out.splitlines()
+        if rc != 0 or len(lines) < 3:
+            return "error", out or f"ssh exited with code {rc}"
+        self.home, self.shell = lines[-3], lines[-2]
+        if lines[-1] != "yes":
+            return "error", f"GNU screen isn't installed on {self.host}. Ask your provider, " \
+                            "or install it there (apt install screen)."
+        return "ok", ""
+
+    def login_argv(self):
+        """Interactive ssh that logs in once and leaves the shared connection open."""
+        return self.ssh_base(batch=False) + ["true"]
+
+    def interactive_argv(self, argv):
+        """argv run in a terminal on the target (ssh -t for a server)."""
+        if not self.remote:
+            return list(argv)
+        return self.ssh_base(batch=False, tty=True) + [shlex.join(argv)]
+
+    def makedirs(self, path):
+        if self.remote:
+            rc, out = self.run(["mkdir", "-p", "--", path])
+            if rc != 0:
+                raise OSError(out or f"mkdir exited with code {rc}")
+        else:
+            os.makedirs(path, exist_ok=True)
+
+    def log_dir(self, conf):
+        if self.remote:
+            return self.expand("~/screenlogs")
+        return os.path.expanduser(conf.get("log_dir") or DEFAULTS["log_dir"])
+
+    def default_folder(self):
+        return "~" if self.remote else HOME
+
+    def default_shell(self, conf):
+        if self.remote:
+            return self.shell or "/bin/sh"
+        return conf.get("shell") or "/bin/bash"
+
+
+TARGET = Target()
+
+
+def set_target(target):
+    global TARGET
+    TARGET = target
+
+
+def valid_host(host):
+    return bool(host) and bool(HOST_RE.match(host))
+
+
 # ------------------------------------------------------------ screen calls
 
 def screen(*args, timeout=5, cwd=None):
-    """Run screen with arguments. Returns (exit code, combined output)."""
-    try:
-        p = subprocess.run(["screen", *args], capture_output=True, text=True,
-                           errors="replace", timeout=timeout, cwd=cwd)
-        return p.returncode, (p.stdout + p.stderr).strip()
-    except subprocess.TimeoutExpired:
-        return 124, "screen did not respond in time."
-    except FileNotFoundError:
-        return 127, "GNU screen is not installed."
+    """Run screen with arguments on the current target. Returns (exit code, output)."""
+    return TARGET.run(["screen", *args], timeout=timeout, cwd=cwd)
 
 
 class Session:
@@ -107,8 +315,7 @@ class Session:
         return "attached" in self.status.lower()
 
 
-def list_sessions():
-    _, out = screen("-ls")
+def parse_sessions(out):
     sessions = []
     for line in out.splitlines():
         if not line.startswith("\t"):
@@ -122,13 +329,18 @@ def list_sessions():
     return sessions
 
 
+def list_sessions():
+    _, out = screen("-ls")
+    return parse_sessions(out)
+
+
 WIN_RE = re.compile(r"(\d+)(\S*)\s(.*?)(?=\s{2,}\d+\S*\s|\s*$)")
 
 
-def list_windows(sid):
-    """Windows in a session as dicts: num, title, current, logging."""
-    rc, out = screen("-S", sid, "-Q", "windows", timeout=3)
-    if rc != 0 or not out or not out[0].isdigit():
+def parse_windows(out):
+    """Windows from `screen -Q windows` output as dicts: num, title, current, logging."""
+    out = out.strip("\n")
+    if not out or not out[0].isdigit():
         return []
     wins = []
     for m in WIN_RE.finditer(out.splitlines()[0]):
@@ -138,17 +350,63 @@ def list_windows(sid):
     return wins
 
 
+def list_windows(sid):
+    rc, out = screen("-S", sid, "-Q", "windows", timeout=3)
+    return parse_windows(out) if rc == 0 else []
+
+
+# One trip to the server for the session list and every live session's windows.
+SNAPSHOT_SCRIPT = (
+    "screen -ls; echo '@@END'; "
+    "T=; command -v timeout >/dev/null 2>&1 && T='timeout 3'; "
+    "screen -ls | awk -F'\t' '/^\t[0-9]+[.]/ && !/[(](Dead|Remote)/ {print $2}' | "
+    "while read -r s; do echo \"@@WIN $s\"; $T screen -S \"$s\" -Q windows </dev/null; echo; done")
+
+
+def snapshot():
+    """All sessions on the current target, with the live ones' windows filled in."""
+    if not TARGET.remote:
+        sessions = list_sessions()
+        for s in sessions:
+            if s.alive:
+                s.windows = list_windows(s.id)
+        return sessions
+    rc, out = TARGET.run_script(SNAPSHOT_SCRIPT, timeout=10, keep_output=True)
+    if rc == 255:
+        return []
+    head, _, rest = out.partition("@@END\n")
+    sessions = parse_sessions(head)
+    by_id = {s.id: s for s in sessions}
+    current = None
+    for line in rest.splitlines():
+        if line.startswith("@@WIN "):
+            current = by_id.get(line[6:].strip())
+        elif current is not None and line.strip():
+            current.windows = parse_windows(line)
+            current = None
+    return sessions
+
+
 def hardcopy(sid, win=None, scrollback=False):
     """Text currently on a window's screen (plus scrollback if asked)."""
+    args = ["-S", sid]
+    if win is not None:
+        args += ["-p", str(win)]
+    args += ["-X", "hardcopy"] + (["-h"] if scrollback else [])
+    if TARGET.remote:
+        # The session writes the file on the server; read it back and remove it.
+        script = ('d="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}"; '
+                  'f=$(mktemp -u "$d/screen-manager-XXXXXXXX") || exit 1; '
+                  f'screen {shlex.join(args)} "$f" >/dev/null 2>&1 || exit 1; '
+                  'i=0; while [ ! -e "$f" ] && [ $i -lt 30 ]; do sleep 0.05; i=$((i+1)); done; '
+                  'sleep 0.05; cat "$f" 2>/dev/null; rc=$?; rm -f "$f"; exit $rc')
+        rc, out = TARGET.run_script(script, timeout=8, keep_output=True)
+        return out.rstrip() + "\n" if rc == 0 else None
     tmpdir = os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()
     fd, path = tempfile.mkstemp(prefix="screen-manager-", suffix=".txt", dir=tmpdir)
     os.close(fd)
     os.unlink(path)
-    args = ["-S", sid]
-    if win is not None:
-        args += ["-p", str(win)]
-    args += ["-X", "hardcopy"] + (["-h"] if scrollback else []) + [path]
-    rc, _ = screen(*args)
+    rc, _ = screen(*args, path)
     text = None
     if rc == 0:
         deadline = time.time() + 1.5
@@ -245,7 +503,7 @@ def save_autostart(entries):
 
 
 def program_argv(conf, command, keep_open):
-    shell = conf.get("shell") or "/bin/bash"
+    shell = TARGET.default_shell(conf)
     if not command:
         return []
     return [shell, "-c", f"{command}; exec {shlex.quote(shell)}" if keep_open else command]
@@ -259,18 +517,21 @@ def start_session(spec, conf):
         args += ["-t", spec["title"]]
     logpath = None
     if spec.get("log"):
-        logdir = os.path.expanduser(conf.get("log_dir") or DEFAULTS["log_dir"])
+        logdir = TARGET.log_dir(conf)
         try:
-            os.makedirs(logdir, exist_ok=True)
+            TARGET.makedirs(logdir)
             logpath = os.path.join(logdir, f"{safe_name(name)}-{time.strftime('%Y%m%d-%H%M%S')}.log")
             args += ["-L", "-Logfile", logpath]
         except OSError as e:
             logpath = None
             autostart_log("start", f"{name}: can't use the log folder ({e}); starting without a log")
     args += program_argv(conf, (spec.get("command") or "").strip(), spec.get("keep", True))
-    folder = os.path.expanduser(spec.get("folder") or HOME)
-    if not os.path.isdir(folder):
-        folder = HOME
+    if TARGET.remote:
+        folder = spec.get("folder") or "~"     # the server falls back to its home folder
+    else:
+        folder = os.path.expanduser(spec.get("folder") or HOME)
+        if not os.path.isdir(folder):
+            folder = HOME
     rc, out = screen(*args, cwd=folder, timeout=10)
     if rc != 0:
         return False, out or f"screen exited with code {rc}"
@@ -283,6 +544,8 @@ def start_session(spec, conf):
 def guess_spec(session, conf):
     """Work out how a running session was started (command, folder) from /proc."""
     spec = new_spec(name=session.name, scrollback=conf.get("scrollback", 5000))
+    if TARGET.remote:
+        return spec
     try:
         out = subprocess.run(["ps", "-o", "pid=", "--ppid", session.pid], capture_output=True,
                              text=True, timeout=3).stdout.split()
@@ -450,13 +713,28 @@ def add_row(grid, row, label, widget, hint=None):
         widget.set_tooltip_text(hint)
 
 
+def folder_input(start):
+    """A folder picker for this computer, or a text box for a folder on a server.
+    Returns (widget, function that reads the chosen folder)."""
+    if TARGET.remote:
+        entry = Gtk.Entry(text=start or "~", activates_default=True)
+        entry.set_tooltip_text(f"A folder on {TARGET.host}. ~ means your home folder there.")
+        return entry, lambda: entry.get_text().strip() or "~"
+    chooser = Gtk.FileChooserButton(title="Choose a working folder",
+                                    action=Gtk.FileChooserAction.SELECT_FOLDER)
+    start = os.path.expanduser(start or HOME)
+    chooser.set_current_folder(start if os.path.isdir(start) else HOME)
+    return chooser, lambda: chooser.get_filename() or HOME
+
+
 # ------------------------------------------------------------ output viewer
 
 class OutputViewer(Gtk.Window):
     """Full scrollback of one window, with find, copy and save."""
 
     def __init__(self, parent, session, win):
-        super().__init__(title=f"Output - {session.name}, window {win}")
+        where = f" on {TARGET.host}" if TARGET.remote else ""
+        super().__init__(title=f"Output - {session.name}, window {win}{where}")
         self.set_transient_for(parent)
         self.set_default_size(860, 600)
         self.sid, self.name, self.win = session.id, session.name, win
@@ -585,6 +863,18 @@ class ScreenManager(Gtk.Window):
         vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.add(vbox)
         vbox.pack_start(self.build_toolbar(), False, False, 0)
+        hbox = Gtk.Box(spacing=6)
+        hbox.set_margin_start(8)
+        hbox.set_margin_end(8)
+        hbox.set_margin_bottom(4)
+        hbox.pack_start(Gtk.Label(label="Sessions on:"), False, False, 0)
+        self.host_combo = Gtk.ComboBoxText()
+        self.host_combo.set_tooltip_text("Manage the screen sessions on this computer, "
+                                         "or on a server (like a seedbox) over SSH")
+        self.host_combo.connect("changed", self.on_host_changed)
+        hbox.pack_start(self.host_combo, False, False, 0)
+        vbox.pack_start(hbox, False, False, 0)
+        self.fill_hosts()
 
         self.paned = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL)
         self.paned.set_position(self.conf.get("pane_position", 250))
@@ -629,9 +919,10 @@ class ScreenManager(Gtk.Window):
         self.b_output = self.tool(bar, "edit-find", "Output",
                                   "View, search and save the full output of the selected window",
                                   self.view_output)
-        self.tool(bar, "system-run", "Autostart",
-                  "Choose sessions that start by themselves at login or at boot", self.autostart_manager)
-        self.tool(bar, "folder", "Logs", "Open the folder where logs are saved", self.open_logs)
+        self.b_autostart = self.tool(bar, "system-run", "Autostart",
+                                     "Choose sessions that start by themselves at login or at boot",
+                                     self.autostart_manager)
+        self.b_logs = self.tool(bar, "folder", "Logs", "Open the folder where logs are saved", self.open_logs)
         self.tool(bar, "edit-clear", "Clean up", "Remove dead sessions (screen -wipe)", self.wipe)
         self.tool(bar, "view-refresh", "Refresh", "Refresh the list (F5)", self.refresh)
         bar.insert(Gtk.SeparatorToolItem(), -1)
@@ -676,8 +967,7 @@ class ScreenManager(Gtk.Window):
         self.view.connect("key-press-event", self.on_list_key)
 
         self.empty = Gtk.Label()
-        self.empty.set_markup("<big>No screen sessions are running.</big>\n\n"
-                              "Click <b>New</b> to start one.")
+        self.set_empty_text()
         self.empty.set_justify(Gtk.Justification.CENTER)
         sw = Gtk.ScrolledWindow()
         sw.add(self.view)
@@ -854,8 +1144,11 @@ class ScreenManager(Gtk.Window):
         return True
 
     def log_dir(self):
-        path = os.path.expanduser(self.conf.get("log_dir") or DEFAULTS["log_dir"])
-        os.makedirs(path, exist_ok=True)
+        path = TARGET.log_dir(self.conf)
+        try:
+            TARGET.makedirs(path)
+        except OSError:
+            pass
         return path
 
     # ----- list
@@ -876,13 +1169,11 @@ class ScreenManager(Gtk.Window):
     def refresh(self):
         prev = self.selected()
         prev_pid = prev.pid if prev else None
-        sessions = list_sessions()
-        for s in sessions:
-            if s.alive:
-                s.windows = list_windows(s.id)
+        sessions = snapshot()
         self.sessions = {s.id: s for s in sessions}
-        auto = {e["name"]: WHEN_SHORT.get(e["when"], "") + ("" if e.get("enabled", True) else " (off)")
-                for e in self.autostart}
+        auto = {} if TARGET.remote else {
+            e["name"]: WHEN_SHORT.get(e["when"], "") + ("" if e.get("enabled", True) else " (off)")
+            for e in self.autostart}
         rows = [(s.id, s.name, s.pid, s.status, str(len(s.windows)) if s.alive else "-", s.created,
                  auto.get(s.name, "")) for s in sessions]
         if rows != self.rows:
@@ -903,7 +1194,12 @@ class ScreenManager(Gtk.Window):
                  f"{attached} attached", f"{len(sessions) - attached - dead} detached"]
         if dead:
             parts.append(f"{dead} dead (Clean up removes them)")
-        self.say(", ".join(parts) + f"   -   updated {time.strftime('%H:%M:%S')}")
+        where = f"On {TARGET.host}: " if TARGET.remote else ""
+        if TARGET.remote and TARGET.last_error:
+            self.say(f"Can't reach {TARGET.host}: {TARGET.last_error}   -   "
+                     f"tried at {time.strftime('%H:%M:%S')}")
+        else:
+            self.say(where + ", ".join(parts) + f"   -   updated {time.strftime('%H:%M:%S')}")
         return True
 
     def on_select(self, _sel):
@@ -915,6 +1211,11 @@ class ScreenManager(Gtk.Window):
         self.frame.set_label(f" {s.name} " if s else " No session selected ")
         self.update_preview()
 
+    def set_empty_text(self):
+        where = GLib.markup_escape_text(TARGET.host) if TARGET.remote else "this computer"
+        self.empty.set_markup(f"<big>No screen sessions are running on {where}.</big>\n\n"
+                              "Click <b>New</b> to start one.")
+
     def update_buttons(self):
         s = self.selected()
         live = bool(s and s.alive)
@@ -924,6 +1225,10 @@ class ScreenManager(Gtk.Window):
         self.b_rename.set_sensitive(live)
         self.b_kill.set_sensitive(bool(s))
         self.b_output.set_sensitive(has_win)
+        self.b_autostart.set_sensitive(not TARGET.remote)
+        self.b_autostart.set_tooltip_text(
+            "Autostart works for this computer. On a server, see the README (cron @reboot)."
+            if TARGET.remote else "Choose sessions that start by themselves at login or at boot")
         self.win_combo.set_sensitive(live)
         for b in self.win_buttons:
             b.set_sensitive(live if b is self.win_buttons[0] else has_win)
@@ -948,8 +1253,10 @@ class ScreenManager(Gtk.Window):
                 items.append(("Detach", self.detach))
             items += [None, ("Rename...", self.rename), ("New window...", self.new_window),
                       ("View output...", self.view_output),
-                      ("Copy attach command", self.copy_attach),
-                      ("Autostart this session...", lambda: self.autostart_manager(preset=s)), None]
+                      ("Copy attach command", self.copy_attach)]
+            if not TARGET.remote:
+                items.append(("Autostart this session...", lambda: self.autostart_manager(preset=s)))
+            items.append(None)
         items.append(("Kill", self.kill))
         for item in items:
             if item is None:
@@ -1026,9 +1333,7 @@ class ScreenManager(Gtk.Window):
         d, grid = form_dialog(self, f"New window in {s.name}", "_Create")
         title = Gtk.Entry(activates_default=True, placeholder_text="Optional")
         cmd = Gtk.Entry(activates_default=True, placeholder_text="Leave empty for a plain shell")
-        folder = Gtk.FileChooserButton(title="Choose a working folder",
-                                       action=Gtk.FileChooserAction.SELECT_FOLDER)
-        folder.set_current_folder(HOME)
+        folder, get_folder = folder_input(TARGET.default_folder())
         keep = Gtk.CheckButton(label="Keep the window open after the command finishes")
         keep.set_active(True)
         add_row(grid, 0, "Window title:", title)
@@ -1040,10 +1345,10 @@ class ScreenManager(Gtk.Window):
         if d.run() != Gtk.ResponseType.OK:
             d.destroy()
             return
-        t, c, wd, k = title.get_text().strip(), cmd.get_text().strip(), folder.get_filename(), keep.get_active()
+        t, c, wd, k = title.get_text().strip(), cmd.get_text().strip(), get_folder(), keep.get_active()
         d.destroy()
         if wd:
-            screen("-S", s.id, "-X", "chdir", wd)
+            screen("-S", s.id, "-X", "chdir", TARGET.expand(wd))
         args = ["-S", s.id, "-X", "screen"]
         if t:
             args += ["-t", t]
@@ -1178,10 +1483,7 @@ class ScreenManager(Gtk.Window):
         cmd = Gtk.Entry(text=spec["command"], activates_default=True,
                         placeholder_text="Leave empty for a plain shell")
         wtitle = Gtk.Entry(text=spec["title"], activates_default=True, placeholder_text="Optional")
-        folder = Gtk.FileChooserButton(title="Choose a working folder",
-                                       action=Gtk.FileChooserAction.SELECT_FOLDER)
-        start_dir = os.path.expanduser(spec.get("folder") or HOME)
-        folder.set_current_folder(start_dir if os.path.isdir(start_dir) else HOME)
+        folder, get_folder = folder_input(spec.get("folder"))
         lines = Gtk.SpinButton.new_with_range(100, 1000000, 1000)
         lines.set_value(int(spec.get("scrollback") or 5000))
         when = Gtk.ComboBoxText()
@@ -1205,12 +1507,13 @@ class ScreenManager(Gtk.Window):
         add_row(grid, 2, "Window title:", wtitle)
         add_row(grid, 3, "Start in folder:", folder)
         add_row(grid, 4, "Scrollback lines:", lines, "How many old lines of output to remember")
-        add_row(grid, 5, "Start automatically:", when,
-                "When I log in: after you log in to the desktop.\n"
-                "When the computer starts: at boot, even before anyone logs in "
-                "(turn on boot start in the Autostart window).")
-        add_row(grid, 6, "Wait before starting (s):", delay,
-                "Useful when the command needs the network or a drive to be ready first")
+        if not TARGET.remote:
+            add_row(grid, 5, "Start automatically:", when,
+                    "When I log in: after you log in to the desktop.\n"
+                    "When the computer starts: at boot, even before anyone logs in "
+                    "(turn on boot start in the Autostart window).")
+            add_row(grid, 6, "Wait before starting (s):", delay,
+                    "Useful when the command needs the network or a drive to be ready first")
         add_row(grid, 7, None, keep)
         add_row(grid, 8, None, log)
         add_row(grid, 9, None, multi)
@@ -1233,7 +1536,7 @@ class ScreenManager(Gtk.Window):
                 break
             self.error(problem)
         result = new_spec(name=nm, command=cmd.get_text().strip(), title=wtitle.get_text().strip(),
-                          folder=folder.get_filename() or HOME, scrollback=int(lines.get_value()),
+                          folder=get_folder(), scrollback=int(lines.get_value()),
                           keep=keep.get_active(), log=log.get_active(), multi=multi.get_active(),
                           when=when.get_active_id() or "never", delay=int(delay.get_value()),
                           enabled=spec.get("enabled", True))
@@ -1257,11 +1560,14 @@ class ScreenManager(Gtk.Window):
         while any(s.name == f"session{n}" for s in self.sessions.values()):
             n += 1
         res = self.session_form(self, "New screen session", "_Create",
-                                new_spec(name=f"session{n}", scrollback=self.conf.get("scrollback", 5000)),
+                                new_spec(name=f"session{n}", scrollback=self.conf.get("scrollback", 5000),
+                                         folder=TARGET.default_folder()),
                                 check=self.check_name)
         if not res:
             return
         spec, attach_now = res
+        if TARGET.remote:
+            spec["when"] = "never"
         if spec["when"] != "never":
             entries = [e for e in self.autostart if e["name"] != spec["name"]] + [spec]
             self.store_autostart(entries)
@@ -1300,8 +1606,9 @@ class ScreenManager(Gtk.Window):
             elif r != 1:
                 return
         argv = ["screen", "-x", s.id] if shared else ["screen", "-d", "-r", s.id]
+        title = f"screen: {s.name}" + (f" on {TARGET.host}" if TARGET.remote else "")
         try:
-            launch(terminal_command(self.conf, f"screen: {s.name}", argv))
+            launch(terminal_command(self.conf, title, TARGET.interactive_argv(argv)))
         except (RuntimeError, OSError) as e:
             self.error("Couldn't open a terminal", str(e))
             return
@@ -1352,8 +1659,11 @@ class ScreenManager(Gtk.Window):
     def copy_attach(self):
         s = self.live_selected()
         if s:
-            Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(f"screen -d -r {s.id}", -1)
-            self.say(f"Copied: screen -d -r {s.id}")
+            cmd = f"screen -d -r {s.id}"
+            if TARGET.remote:
+                cmd = f"{TARGET.ssh_command()} {shlex.quote(cmd)}"
+            Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(cmd, -1)
+            self.say(f"Copied: {cmd}")
 
     def view_output(self):
         s, num = self.live_selected(), self.current_window()
@@ -1361,6 +1671,11 @@ class ScreenManager(Gtk.Window):
             OutputViewer(self, s, num)
 
     def open_logs(self):
+        if TARGET.remote:
+            self.message(Gtk.MessageType.INFO, f"Logs are saved on {TARGET.host}",
+                         f"They're in {self.log_dir()} on the server. To read one there, attach to a "
+                         "session or run:  " + TARGET.ssh_command() + " ls ~/screenlogs")
+            return
         try:
             launch(["xdg-open", self.log_dir()])
         except OSError as e:
@@ -1369,6 +1684,8 @@ class ScreenManager(Gtk.Window):
     # ----- autostart window
 
     def autostart_manager(self, preset=None):
+        if TARGET.remote:
+            return
         entries = [new_spec(**e) for e in self.autostart]
         d = Gtk.Dialog(title="Autostart", transient_for=self, modal=True)
         d.add_buttons("_Close", Gtk.ResponseType.CLOSE)
@@ -1591,6 +1908,92 @@ class ScreenManager(Gtk.Window):
             Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(command, -1)
             self.say(f"Copied: {command}")
 
+    # ----- this computer or a server
+
+    def fill_hosts(self, active=None):
+        self.updating_hosts = True
+        self.host_combo.remove_all()
+        self.host_combo.append("", "This computer")
+        for h in self.conf.get("hosts", []):
+            self.host_combo.append("host:" + h, h)
+        self.host_combo.append("add", "Add a server...")
+        if TARGET.remote:
+            self.host_combo.append("remove", f"Forget {TARGET.host}")
+        self.host_combo.set_active_id(active if active is not None else
+                                      ("host:" + TARGET.host if TARGET.remote else ""))
+        self.updating_hosts = False
+
+    def on_host_changed(self, combo):
+        if getattr(self, "updating_hosts", False):
+            return
+        choice = combo.get_active_id()
+        current = "host:" + TARGET.host if TARGET.remote else ""
+        if choice == "add":
+            host = self.ask_text("Add a server",
+                                 "Server to manage over SSH (user@server, or a Host from ~/.ssh/config):",
+                                 check=lambda v: None if valid_host(v) else HOST_HELP)
+            if host and self.connect_to(host):
+                hosts = self.conf.setdefault("hosts", [])
+                if host not in hosts:
+                    hosts.append(host)
+                    save_conf(self.conf)
+            self.fill_hosts()
+        elif choice == "remove":
+            host = TARGET.host
+            self.conf["hosts"] = [h for h in self.conf.get("hosts", []) if h != host]
+            save_conf(self.conf)
+            self.connect_to(None)
+            self.fill_hosts()
+        elif choice is not None and choice != current:
+            self.connect_to(choice[5:] if choice.startswith("host:") else None)
+            self.fill_hosts()
+
+    def connect_to(self, host):
+        """Switch to this computer (host None) or a server. Returns True if it worked."""
+        target = Target(host)
+        while True:
+            self.say(f"Connecting to {host}..." if host else "Switching to this computer...")
+            while Gtk.events_pending():
+                Gtk.main_iteration()
+            state, msg = target.probe()
+            if state == "ok":
+                break
+            if state == "error":
+                self.error(f"Can't use {target.label}", msg)
+                return False
+            # Needs a password, a key passphrase or a host key check: do that in a terminal.
+            script = (shlex.join(target.login_argv()) + " && exit 0; echo; "
+                      "echo 'That did not work. Check the server name and your password or key.'; "
+                      "printf 'Press Enter to close. '; read x")
+            try:
+                launch(terminal_command(self.conf, f"Log in to {host}", ["sh", "-c", script]))
+            except (RuntimeError, OSError) as e:
+                self.error("Couldn't open a terminal to log in", str(e))
+                return False
+            d = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.INFO,
+                                  buttons=Gtk.ButtonsType.NONE, text=f"Log in to {host}")
+            d.format_secondary_text(
+                f"A terminal opened to log in to {host}. Type your password there (or accept the "
+                "server's key the first time), then come back and click Continue.\n\n"
+                f"({msg})")
+            d.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, "C_ontinue", Gtk.ResponseType.OK)
+            d.set_default_response(Gtk.ResponseType.OK)
+            ok = d.run() == Gtk.ResponseType.OK
+            d.destroy()
+            if not ok:
+                self.refresh()
+                return False
+        set_target(target)
+        self.set_title(APP_NAME + (f" - {host}" if host else ""))
+        self.set_empty_text()
+        self.rows = None
+        self.win_sig = None
+        self.last_preview = None
+        self.refresh()
+        self.on_select(None)
+        self.say(f"Showing the sessions on {target.label}. " + self.status.get_text())
+        return True
+
     # ----- settings and about
 
     def preferences(self):
@@ -1634,7 +2037,8 @@ class ScreenManager(Gtk.Window):
     def about(self):
         d = Gtk.AboutDialog(transient_for=self, modal=True, program_name=APP_NAME, version=VERSION,
                             logo_icon_name="utilities-terminal",
-                            comments="Create, rename, attach and control GNU screen sessions.\n\n"
+                            comments="Create, rename, attach and control GNU screen sessions,\n"
+                                     "on this computer or on a server over SSH.\n\n"
                                      "Inside an attached session: Ctrl+A then D detaches,\n"
                                      "Ctrl+A then C opens a window, Ctrl+A then N/P switches.")
         d.run()
@@ -1647,8 +2051,624 @@ class ScreenManager(Gtk.Window):
         return False
 
 
+# ------------------------------------------------------ terminal interface
+
+TUI_HELP = [
+    ("Up/Down, PgUp/PgDn", "choose a session"),
+    ("Left/Right  [ ]", "choose a window in the session"),
+    ("Enter or a", "attach (Ctrl+A then D comes back here)"),
+    ("A", "attach shared, without detaching anyone else"),
+    ("n", "new session"),
+    ("t", "new window in the session"),
+    ("W", "close the chosen window"),
+    ("s", "send a command line to the window"),
+    ("S", "send a key: Enter, Ctrl+C, Ctrl+D, Ctrl+Z, Tab or Esc"),
+    ("o", "view the window's output with scrollback (/ search, w save)"),
+    ("l", "turn logging of the window on or off"),
+    ("r", "rename the session"),
+    ("d", "detach the session (it keeps running)"),
+    ("x", "kill the session, or remove a dead one"),
+    ("c", "clean up dead sessions"),
+    ("h", "switch between this computer and a server"),
+    ("/", "filter the list by name"),
+    ("g or F5", "refresh now"),
+    ("?", "this help"),
+    ("q", "quit (sessions keep running)"),
+]
+
+SEND_KEYS = [("Enter", "\r"), ("Ctrl+C", "\x03"), ("Ctrl+D", "\x04"), ("Ctrl+Z", "\x1a"),
+             ("Tab", "\t"), ("Esc", "\x1b")]
+
+
+class TUI:
+    """The curses version of the window, for servers and terminals without a desktop."""
+
+    def __init__(self, conf):
+        self.conf = conf
+        self.sessions = []
+        self.sel = 0
+        self.top = 0
+        self.win_index = {}            # session id -> chosen window position
+        self.filter = ""
+        self.msg = ""
+        self.msg_bad = False
+        self.history = []
+        self.preview = ""
+        self.preview_key = None
+        self.preview_time = 0
+        self.last_refresh = 0
+        self.stdscr = None
+
+    # ----- running
+
+    def run(self):
+        os.environ.setdefault("ESCDELAY", "25")
+        try:
+            return curses.wrapper(self.main)
+        except KeyboardInterrupt:
+            return 0
+
+    def main(self, stdscr):
+        self.stdscr = stdscr
+        curses.curs_set(0)
+        stdscr.keypad(True)
+        self.colors = {}
+        if curses.has_colors():
+            curses.use_default_colors()
+            for i, (name, fg) in enumerate([("attached", curses.COLOR_GREEN),
+                                            ("detached", curses.COLOR_CYAN),
+                                            ("dead", curses.COLOR_RED),
+                                            ("title", curses.COLOR_YELLOW),
+                                            ("bad", curses.COLOR_RED)], start=1):
+                curses.init_pair(i, fg, -1)
+                self.colors[name] = curses.color_pair(i)
+        if os.environ.get("STY"):
+            self.say("Running inside screen: in an attached session, Ctrl+A A D detaches the inner one.")
+        self.refresh(force=True)
+        while True:
+            self.draw()
+            stdscr.timeout(500)
+            try:
+                key = stdscr.get_wch()
+            except curses.error:
+                key = None
+            if key is None:
+                self.refresh()
+                continue
+            if self.handle(key) == "quit":
+                return 0
+
+    def color(self, name):
+        return self.colors.get(name, 0)
+
+    def say(self, text, bad=False):
+        self.msg, self.msg_bad = text, bad
+
+    # ----- data
+
+    def visible(self):
+        f = self.filter.lower()
+        return [s for s in self.sessions if f in s.name.lower()] if f else list(self.sessions)
+
+    def current(self):
+        rows = self.visible()
+        if not rows:
+            return None
+        self.sel = max(0, min(self.sel, len(rows) - 1))
+        return rows[self.sel]
+
+    def current_window(self, s=None):
+        s = s or self.current()
+        if not s or not s.alive or not s.windows:
+            return None
+        i = max(0, min(self.win_index.get(s.id, 0), len(s.windows) - 1))
+        self.win_index[s.id] = i
+        return s.windows[i]
+
+    def refresh(self, force=False):
+        now = time.time()
+        if force or now - self.last_refresh >= max(1, int(self.conf.get("refresh_seconds", 3))):
+            keep = self.current()
+            self.sessions = snapshot()
+            self.last_refresh = now
+            if keep:
+                ids = [s.id for s in self.visible()]
+                if keep.id in ids:
+                    self.sel = ids.index(keep.id)
+            if TARGET.remote and TARGET.last_error:
+                self.say(f"Can't reach {TARGET.host}: {TARGET.last_error}", bad=True)
+            self.preview_key = None
+        s, w = self.current(), self.current_window()
+        key = (s.id, w["num"]) if s and w else None
+        if key != self.preview_key or now - self.preview_time >= 2:
+            self.preview_key, self.preview_time = key, now
+            self.preview = (hardcopy(s.id, w["num"]) or "") if key else ""
+
+    # ----- drawing
+
+    def put(self, y, x, text, attr=0, width=None):
+        h, w = self.stdscr.getmaxyx()
+        if y < 0 or y >= h or x >= w:
+            return
+        width = w - x if width is None else min(width, w - x)
+        if y == h - 1:
+            width -= 1                         # writing the last cell raises an error
+        if width <= 0:
+            return
+        try:
+            self.stdscr.addnstr(y, x, text.replace("\t", "    "), width, attr)
+        except curses.error:
+            pass
+
+    def draw(self):
+        scr = self.stdscr
+        scr.erase()
+        h, w = scr.getmaxyx()
+        if h < 8 or w < 40:
+            self.put(0, 0, "Make the terminal bigger (at least 40x8).")
+            scr.refresh()
+            return
+        rows = self.visible()
+        live = sum(1 for s in self.sessions if s.alive)
+        head = f" {APP_NAME} {VERSION}  -  {TARGET.label}  -  {live} running"
+        dead = len(self.sessions) - live
+        if dead:
+            head += f", {dead} dead"
+        if self.filter:
+            head += f"  -  filter: {self.filter}"
+        self.put(0, 0, head.ljust(w), curses.A_REVERSE)
+
+        list_h = max(3, min(len(rows) + 1, (h - 4) // 2))
+        self.put(1, 0, f" {'SESSION':<24} {'STATUS':<12} {'WIN':>3}  {'CREATED'}", curses.A_BOLD)
+        body = list_h - 1
+        if self.sel < self.top:
+            self.top = self.sel
+        elif self.sel >= self.top + body:
+            self.top = self.sel - body + 1
+        if not rows:
+            where = TARGET.host if TARGET.remote else "this computer"
+            self.put(2, 1, f"No screen sessions on {where}" + (" match the filter." if self.filter else
+                                                              ". Press n to start one."))
+        for i, s in enumerate(rows[self.top:self.top + body]):
+            idx = self.top + i
+            kind = "dead" if not s.alive else ("attached" if s.attached else "detached")
+            status = s.status.split(")")[0].strip("()") if s.status else kind
+            line = f" {s.name:<24.24} {status:<12.12} {len(s.windows) if s.alive else '-':>3}  {s.created}"
+            attr = self.color(kind) | (curses.A_REVERSE if idx == self.sel else 0)
+            self.put(2 + i, 0, line.ljust(w), attr)
+
+        y = 1 + list_h
+        s, win = self.current(), self.current_window()
+        tabs = " "
+        if s and s.alive and s.windows:
+            for wi in s.windows:
+                mark = "*" if win and wi["num"] == win["num"] else " "
+                log = " (log)" if wi.get("logging") else ""
+                tabs += f"[{mark}{wi['num']} {wi['title']}{log}] "
+        elif s:
+            tabs += "(this session is dead: press x to remove it)" if not s.alive else ""
+        self.put(y, 0, ("-" * w))
+        self.put(y, 2, tabs[:w - 4], self.color("title") | curses.A_BOLD)
+        y += 1
+        area = h - y - 2
+        lines = self.preview.rstrip("\n").split("\n") if self.preview else []
+        for i, line in enumerate(lines[-area:] if area > 0 else []):
+            self.put(y + i, 0, line)
+
+        self.put(h - 2, 0, (" " + self.msg).ljust(w),
+                 (self.color("bad") if self.msg_bad else 0) | curses.A_BOLD)
+        keys = " Enter attach  n new  t window  s send  o output  d detach  x kill  h host  ? help  q quit"
+        self.put(h - 1, 0, keys.ljust(w), curses.A_REVERSE)
+        scr.refresh()
+
+    # ----- prompts
+
+    def prompt(self, label, default=""):
+        """One line of text at the bottom. Esc cancels (returns None)."""
+        scr = self.stdscr
+        h, w = scr.getmaxyx()
+        text = list(default)
+        pos = len(text)
+        hist = [None] + self.history[::-1] if label.startswith("Send") else [None]
+        hi = 0
+        curses.curs_set(1)
+        scr.timeout(-1)
+        try:
+            while True:
+                room = max(1, w - len(label) - 3)
+                start = max(0, pos - room + 1)
+                self.put(h - 1, 0, " " * w, curses.A_REVERSE)
+                self.put(h - 1, 0, " " + label + " ", curses.A_REVERSE | curses.A_BOLD)
+                self.put(h - 1, len(label) + 2, "".join(text[start:start + room]))
+                try:
+                    scr.move(h - 1, min(w - 2, len(label) + 2 + pos - start))
+                except curses.error:
+                    pass
+                scr.refresh()
+                k = scr.get_wch()
+                if k in ("\n", "\r", curses.KEY_ENTER):
+                    return "".join(text)
+                if k == "\x1b":
+                    return None
+                if k in (curses.KEY_BACKSPACE, "\x7f", "\b"):
+                    if pos:
+                        del text[pos - 1]
+                        pos -= 1
+                elif k == curses.KEY_DC:
+                    if pos < len(text):
+                        del text[pos]
+                elif k == curses.KEY_LEFT:
+                    pos = max(0, pos - 1)
+                elif k == curses.KEY_RIGHT:
+                    pos = min(len(text), pos + 1)
+                elif k in (curses.KEY_HOME, "\x01"):
+                    pos = 0
+                elif k in (curses.KEY_END, "\x05"):
+                    pos = len(text)
+                elif k == "\x15":
+                    text, pos = [], 0
+                elif k in (curses.KEY_UP, curses.KEY_DOWN) and len(hist) > 1:
+                    hi = max(0, min(len(hist) - 1, hi + (1 if k == curses.KEY_UP else -1)))
+                    text = list(hist[hi] or "")
+                    pos = len(text)
+                elif isinstance(k, str) and k.isprintable():
+                    text.insert(pos, k)
+                    pos += 1
+                elif k == curses.KEY_RESIZE:
+                    h, w = scr.getmaxyx()
+                    self.draw()
+        finally:
+            curses.curs_set(0)
+
+    def ask_name(self, label, default="", ignore=None):
+        while True:
+            name = self.prompt(label, default)
+            if name is None or not name.strip():
+                return None
+            name = name.strip()
+            if not NAME_RE.match(name):
+                self.say("That name won't work. " + NAME_HELP, bad=True)
+            elif any(s.alive and s.name == name and s.pid != ignore for s in self.sessions):
+                self.say(f"A session called '{name}' is already running. Pick another name.", bad=True)
+            else:
+                return name
+            default = name
+            self.draw()
+
+    def yes(self, question):
+        answer = self.prompt(question + " (y/N)")
+        return bool(answer) and answer.strip().lower() in ("y", "yes")
+
+    def checked(self, *args, done=""):
+        rc, out = screen(*args)
+        if rc != 0:
+            self.say(f"screen reported a problem: {out or rc}", bad=True)
+            return False
+        if done:
+            self.say(done)
+        time.sleep(0.2)
+        self.refresh(force=True)
+        return True
+
+    # ----- leaving curses for a while
+
+    def outside(self, argv, pause=False):
+        """Run an interactive program in this terminal, then come back."""
+        curses.def_prog_mode()
+        curses.endwin()
+        try:
+            rc = subprocess.call(argv)
+        except OSError as e:
+            print(e)
+            rc = 1
+        if pause:
+            try:
+                input("Press Enter to go back to Screen Manager. ")
+            except EOFError:
+                pass
+        curses.reset_prog_mode()
+        self.stdscr.clear()
+        curses.curs_set(0)
+        return rc
+
+    def pager(self, text, title, at_end=True):
+        """Scrollable text viewer with search and save."""
+        scr = self.stdscr
+        lines = text.rstrip("\n").split("\n")
+        h, w = scr.getmaxyx()
+        top = max(0, len(lines) - (h - 2)) if at_end else 0
+        found = ""
+        scr.timeout(-1)
+        while True:
+            h, w = scr.getmaxyx()
+            page = max(1, h - 2)
+            top = max(0, min(top, len(lines) - page))
+            scr.erase()
+            self.put(0, 0, f" {title}  -  lines {top + 1}-{min(len(lines), top + page)} of {len(lines)}".ljust(w),
+                     curses.A_REVERSE)
+            for i, line in enumerate(lines[top:top + page]):
+                attr = curses.A_BOLD if found and found.lower() in line.lower() else 0
+                self.put(1 + i, 0, line, attr)
+            self.put(h - 1, 0, " Up/Down PgUp/PgDn Home/End move  / search  n next  w save to a file  q back".ljust(w),
+                     curses.A_REVERSE)
+            scr.refresh()
+            k = scr.get_wch()
+            if k in ("q", "\x1b", "o"):
+                return
+            if k == curses.KEY_UP or k == "k":
+                top -= 1
+            elif k == curses.KEY_DOWN or k == "j":
+                top += 1
+            elif k in (curses.KEY_PPAGE, "b"):
+                top -= page
+            elif k in (curses.KEY_NPAGE, " "):
+                top += page
+            elif k in (curses.KEY_HOME, "g"):
+                top = 0
+            elif k in (curses.KEY_END, "G"):
+                top = len(lines)
+            elif k in ("/", "n"):
+                if k == "/":
+                    found = self.prompt("Search for:", found) or ""
+                if found:
+                    hits = [i for i, l in enumerate(lines) if found.lower() in l.lower()]
+                    after = [i for i in hits if i > top]
+                    if after or hits:
+                        top = (after or hits)[0]
+            elif k == "w":
+                default = os.path.join(HOME, f"{safe_name(title.split()[0])}-{time.strftime('%Y%m%d-%H%M%S')}.txt")
+                path = self.prompt("Save to (on this computer):", default)
+                if path:
+                    try:
+                        with open(os.path.expanduser(path), "w") as f:
+                            f.write(text)
+                        self.say(f"Saved the output to {path}")
+                    except OSError as e:
+                        self.say(f"Couldn't save: {e}", bad=True)
+                    return
+
+    # ----- keys
+
+    def handle(self, k):
+        s = self.current()
+        win = self.current_window()
+        rows = self.visible()
+        if k in ("q", "Q"):
+            return "quit"
+        if k == curses.KEY_RESIZE:
+            return
+        if k in (curses.KEY_UP, "k"):
+            self.sel = max(0, self.sel - 1)
+        elif k in (curses.KEY_DOWN, "j"):
+            self.sel = min(max(0, len(rows) - 1), self.sel + 1)
+        elif k == curses.KEY_PPAGE:
+            self.sel = max(0, self.sel - 10)
+        elif k == curses.KEY_NPAGE:
+            self.sel = min(max(0, len(rows) - 1), self.sel + 10)
+        elif k == curses.KEY_HOME:
+            self.sel = 0
+        elif k == curses.KEY_END:
+            self.sel = max(0, len(rows) - 1)
+        elif k in (curses.KEY_LEFT, curses.KEY_RIGHT, "[", "]") and s and s.windows:
+            step = -1 if k in (curses.KEY_LEFT, "[") else 1
+            self.win_index[s.id] = (self.win_index.get(s.id, 0) + step) % len(s.windows)
+        elif k in ("g", curses.KEY_F5):
+            self.refresh(force=True)
+            self.say("Refreshed")
+            return
+        elif k == "?":
+            text = "\n".join(f"  {a:<22} {b}" for a, b in TUI_HELP)
+            text += ("\n\n  Inside an attached session: Ctrl+A then D detaches and brings you back here,\n"
+                     "  Ctrl+A then C opens a window, Ctrl+A then N / P switches windows.\n\n"
+                     f"  Showing: {TARGET.label}.  Settings: {CONF_PATH}")
+            self.pager(text, "Keys", at_end=False)
+        elif k == "/":
+            f = self.prompt("Show sessions whose name contains:", self.filter)
+            if f is not None:
+                self.filter = f.strip()
+                self.sel = 0
+        elif k == "n":
+            self.new_session()
+        elif k == "c":
+            _, out = screen("-wipe")
+            removed = out.count("removed")
+            self.say(f"Cleaned up {removed} dead session(s)" if removed else "There were no dead sessions")
+            self.refresh(force=True)
+        elif k == "h":
+            self.switch_host()
+        elif not s:
+            self.say("Choose a session first (or press n to start one).")
+        elif k == "x":
+            if not s.alive:
+                screen("-wipe", s.id)
+                self.say(f"Removed dead session {s.name}")
+                self.refresh(force=True)
+            elif not self.conf.get("confirm_kill", True) or self.yes(
+                    f"Kill {s.name} and everything running in it?"):
+                self.checked("-S", s.id, "-X", "quit", done=f"Killed session {s.name}")
+        elif not s.alive:
+            self.say(f"{s.name} is dead. Press x to remove it, or c to clean up all dead sessions.")
+        elif k in ("\n", "\r", curses.KEY_ENTER, "a", "A"):
+            argv = ["screen", "-x", s.id] if k == "A" else ["screen", "-d", "-r", s.id]
+            rc = self.outside(TARGET.interactive_argv(argv))
+            self.say(f"Back from {s.name}" if rc == 0 else f"screen exited with code {rc}", bad=rc != 0)
+            self.refresh(force=True)
+        elif k == "d":
+            if s.attached:
+                self.checked("-d", s.id, done=f"Detached {s.name}; it keeps running")
+            else:
+                self.say(f"{s.name} isn't attached anywhere.")
+        elif k == "r":
+            new = self.ask_name(f"New name for {s.name}:", s.name, ignore=s.pid)
+            if new and new != s.name:
+                self.checked("-S", s.id, "-X", "sessionname", new, done=f"Renamed {s.name} to {new}")
+        elif k == "t":
+            self.new_window(s)
+        elif win is None:
+            self.say("That session has no windows to work with yet.")
+        elif k == "W":
+            if self.yes(f"Close window {win['num']} ({win['title']}) in {s.name}?"):
+                self.checked("-S", s.id, "-p", str(win["num"]), "-X", "kill",
+                             done=f"Closed window {win['num']} in {s.name}")
+        elif k == "s":
+            line = self.prompt(f"Send to {s.name} window {win['num']}:")
+            if line:
+                self.history = [h for h in self.history if h != line][-49:] + [line]
+                rc, out = stuff(s.id, win["num"], line + "\r")
+                self.say(f"Sent: {line}" if rc == 0 else f"Couldn't send: {out}", bad=rc != 0)
+                time.sleep(0.3)
+                self.preview_key = None
+        elif k == "S":
+            names = "  ".join(f"{i + 1}={n}" for i, (n, _) in enumerate(SEND_KEYS))
+            choice = self.prompt(f"Key to send ({names}):")
+            if choice and choice.strip().isdigit() and 1 <= int(choice) <= len(SEND_KEYS):
+                n, seq = SEND_KEYS[int(choice) - 1]
+                rc, out = stuff(s.id, win["num"], seq)
+                self.say(f"Sent {n}" if rc == 0 else f"Couldn't send: {out}", bad=rc != 0)
+                time.sleep(0.3)
+                self.preview_key = None
+        elif k == "o":
+            self.say("Reading the output...")
+            self.draw()
+            text = hardcopy(s.id, win["num"], scrollback=True)
+            if text is None:
+                self.say("Couldn't read that window's output.", bad=True)
+            else:
+                self.pager(text, f"{s.name} window {win['num']} ({win['title']})")
+        elif k == "l":
+            target = ["-S", s.id, "-p", str(win["num"]), "-X"]
+            if win.get("logging"):
+                self.checked(*target, "log", "off", done=f"Stopped logging window {win['num']}")
+            else:
+                logdir = TARGET.log_dir(self.conf)
+                try:
+                    TARGET.makedirs(logdir)
+                except OSError as e:
+                    self.say(f"Can't use the log folder: {e}", bad=True)
+                    return
+                path = os.path.join(logdir, f"{safe_name(s.name)}-window{win['num']}-"
+                                            f"{time.strftime('%Y%m%d-%H%M%S')}.log")
+                screen(*target, "logfile", path)
+                screen(*target, "logfile", "flush", "2")
+                self.checked(*target, "log", "on", done=f"Logging window {win['num']} to {path}")
+        self.refresh()
+
+    def new_session(self):
+        n = 1
+        names = {s.name for s in self.sessions if s.alive}
+        while f"session{n}" in names:
+            n += 1
+        name = self.ask_name("Name for the new session:", f"session{n}")
+        if not name:
+            return
+        cmd = self.prompt("Command to run (empty for a plain shell):")
+        if cmd is None:
+            return
+        folder = self.prompt("Start in folder:", TARGET.default_folder())
+        if folder is None:
+            return
+        log = self.yes("Save everything it prints to a log file?")
+        ok, msg = start_session(new_spec(name=name, command=cmd.strip(), folder=folder.strip() or "~",
+                                         log=log, scrollback=self.conf.get("scrollback", 5000)), self.conf)
+        self.say(msg, bad=not ok)
+        time.sleep(0.2)
+        self.refresh(force=True)
+        ids = [s.name for s in self.visible()]
+        if name in ids:
+            self.sel = ids.index(name)
+
+    def new_window(self, s):
+        title = self.prompt(f"Title for the new window in {s.name} (optional):")
+        if title is None:
+            return
+        cmd = self.prompt("Command to run (empty for a plain shell):")
+        if cmd is None:
+            return
+        folder = self.prompt("Start in folder:", TARGET.default_folder())
+        if folder is None:
+            return
+        if folder.strip():
+            screen("-S", s.id, "-X", "chdir", TARGET.expand(folder.strip()))
+        args = ["-S", s.id, "-X", "screen"] + (["-t", title.strip()] if title.strip() else [])
+        args += program_argv(self.conf, cmd.strip(), True)
+        if self.checked(*args, done=f"Opened a new window in {s.name}"):
+            fresh = next((x for x in self.sessions if x.id == s.id), None)
+            if fresh and fresh.windows:
+                self.win_index[s.id] = len(fresh.windows) - 1
+
+    def switch_host(self):
+        hosts = self.conf.get("hosts", [])
+        options = ["This computer"] + hosts
+        listing = "  ".join(f"{i}={h}" for i, h in enumerate(options))
+        answer = self.prompt(f"Show sessions on ({listing}, or type user@server):")
+        if answer is None or not answer.strip():
+            return
+        answer = answer.strip()
+        if answer.isdigit() and int(answer) < len(options):
+            host = None if int(answer) == 0 else options[int(answer)]
+        else:
+            host = answer
+        if host and not valid_host(host):
+            self.say(HOST_HELP, bad=True)
+            return
+        if self.connect(host) and host and host not in hosts:
+            self.conf.setdefault("hosts", []).append(host)
+            save_conf(self.conf)
+
+    def connect(self, host):
+        target = Target(host)
+        self.say(f"Connecting to {host}..." if host else "Switching to this computer...")
+        self.draw()
+        state, msg = target.probe()
+        if state == "login":
+            # Password, key passphrase or first-time host key: ask in the terminal.
+            curses.def_prog_mode()
+            curses.endwin()
+            print(f"Logging in to {host} ({msg})")
+            rc = subprocess.call(target.login_argv())
+            curses.reset_prog_mode()
+            self.stdscr.clear()
+            curses.curs_set(0)
+            state, msg = target.probe() if rc == 0 else ("error", f"ssh exited with code {rc}")
+        if state != "ok":
+            self.say(f"Can't use {target.label}: {msg}", bad=True)
+            return False
+        set_target(target)
+        self.sel = 0
+        self.win_index = {}
+        self.refresh(force=True)
+        self.say(f"Showing the sessions on {target.label}")
+        return True
+
+
+HELP = f"""{APP_NAME} {VERSION} - manage GNU screen sessions.
+
+Usage:
+  screen-manager                     open the desktop window (or the terminal
+                                     interface when there's no desktop)
+  screen-manager --tui               use the terminal interface
+  screen-manager --host user@server  manage the sessions on a server over SSH
+                                     (works with the window and with --tui)
+  screen-manager --autostart login   start the "when I log in" sessions
+  screen-manager --autostart boot    start the "when the computer starts" sessions
+  screen-manager --autostart all     start every enabled autostart session now
+  screen-manager --version           show the version
+  screen-manager --help              show this help
+
+The server can be user@server, user@server:port (when SSH isn't on port 22),
+or any Host name from ~/.ssh/config. Screen Manager reuses one SSH connection, so you
+log in once. In the terminal interface, press ? for the keys.
+"""
+
+
 def main():
     args = sys.argv[1:]
+    if "-h" in args or "--help" in args:
+        print(HELP)
+        return 0
+    if "--version" in args:
+        print(f"{APP_NAME} {VERSION}")
+        return 0
     if "--autostart" in args:
         i = args.index("--autostart")
         mode = args[i + 1] if i + 1 < len(args) and args[i + 1] in ("login", "boot", "all") else "login"
@@ -1656,17 +2676,66 @@ def main():
             autostart_log(mode, "FAILED - GNU screen is not installed")
             return 1
         return run_autostart(mode)
-    if "--version" in sys.argv[1:]:
-        print(f"{APP_NAME} {VERSION}")
-        return 0
-    if "-h" in sys.argv[1:] or "--help" in sys.argv[1:]:
-        print(__doc__ or "screen-manager: a GTK program for GNU screen sessions.\n"
-              "Run it with no options to open the window.")
-        return 0
-    if not Gtk.init_check()[0]:
-        print("screen-manager: can't open a window (no graphical display found).", file=sys.stderr)
+    host = None
+    for i, a in enumerate(args):
+        if a == "--host":
+            host = args[i + 1] if i + 1 < len(args) else ""
+        elif a.startswith("--host="):
+            host = a.split("=", 1)[1]
+    if host is not None and not valid_host(host):
+        print(f"screen-manager: --host needs a server name. {HOST_HELP}", file=sys.stderr)
+        return 2
+    unknown = [a for a in args if a.startswith("-") and a not in ("--tui", "--host")
+               and not a.startswith("--host=")]
+    if unknown:
+        print(f"screen-manager: unknown option {unknown[0]} (try --help)", file=sys.stderr)
+        return 2
+
+    want_tui = "--tui" in args
+    has_display = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+    if not want_tui and (not HAVE_GTK or not has_display) and sys.stdin.isatty() and sys.stdout.isatty():
+        want_tui = True
+    if want_tui and curses is None:
+        print("screen-manager: the terminal interface needs Python's curses module.", file=sys.stderr)
         return 1
-    if not shutil.which("screen"):
+    if want_tui and not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print("screen-manager: --tui needs to run in a terminal.", file=sys.stderr)
+        return 1
+
+    conf = load_conf()
+    if host:
+        target = Target(host)
+        if want_tui:
+            state, msg = target.probe()
+            if state == "login":
+                print(f"Logging in to {host} ({msg})")
+                rc = subprocess.call(target.login_argv())
+                state, msg = target.probe() if rc == 0 else ("error", f"ssh exited with code {rc}")
+            if state != "ok":
+                print(f"screen-manager: can't use {host}: {msg}", file=sys.stderr)
+                return 1
+            set_target(target)
+            if host not in conf.get("hosts", []):
+                conf.setdefault("hosts", []).append(host)
+                save_conf(conf)
+    elif not shutil.which("screen"):
+        if want_tui or not HAVE_GTK:
+            print("screen-manager: GNU screen isn't installed. Install it with:  su -c 'apt install screen'",
+                  file=sys.stderr)
+            return 1
+
+    if want_tui:
+        return TUI(conf).run()
+
+    if not HAVE_GTK:
+        print("screen-manager: the desktop window needs python3-gi and gir1.2-gtk-3.0.\n"
+              "Use the terminal interface with:  screen-manager --tui", file=sys.stderr)
+        return 1
+    if not Gtk.init_check()[0]:
+        print("screen-manager: can't open a window (no graphical display found).\n"
+              "Use the terminal interface with:  screen-manager --tui", file=sys.stderr)
+        return 1
+    if not host and not shutil.which("screen"):
         d = Gtk.MessageDialog(message_type=Gtk.MessageType.ERROR, buttons=Gtk.ButtonsType.OK,
                               text="GNU screen isn't installed")
         d.format_secondary_text("Install it with:  su -c 'apt install screen'")
@@ -1678,7 +2747,15 @@ def main():
             sync_autostart(entries)
     except Exception as e:  # never block the window over this
         print(f"screen-manager: couldn't update autostart: {e}", file=sys.stderr)
-    ScreenManager()
+    win = ScreenManager()
+    if host:
+        if host not in win.conf.get("hosts", []):
+            win.conf.setdefault("hosts", []).append(host)
+            save_conf(win.conf)
+        if win.connect_to(host):
+            win.fill_hosts()
+        else:
+            win.fill_hosts()
     Gtk.main()
     return 0
 

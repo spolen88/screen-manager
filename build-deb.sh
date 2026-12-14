@@ -43,7 +43,7 @@ cat > "$ROOT/usr/share/applications/screen-manager.desktop" <<'EOF'
 Type=Application
 Name=Screen Manager
 GenericName=Screen session manager
-Comment=Create, rename, attach and control GNU screen sessions
+Comment=Create, rename, attach and control GNU screen sessions, here or on a server
 Exec=screen-manager
 Icon=utilities-terminal
 Terminal=false
@@ -74,18 +74,32 @@ chmod 644 "$DOC/changelog.Debian.gz"
 gzip -9n > "$ROOT/usr/share/man/man1/screen-manager.1.gz" <<EOF
 .TH SCREEN-MANAGER 1 "$(date '+%B %Y')" "Screen Manager $VERSION" "User Commands"
 .SH NAME
-screen-manager \- a desktop program for GNU screen sessions
+screen-manager \- manage GNU screen sessions, locally or on a server over SSH
 .SH SYNOPSIS
 .B screen-manager
-.RB [ \-\-autostart " " login | boot | all ]
+.RB [ \-\-tui ]
+.RB [ \-\-host " " \fIuser@server\fR ]
+.br
+.B screen-manager
+.RB \-\-autostart " " login | boot | all
 .RB [ \-\-version ]
 .RB [ \-\-help ]
 .SH DESCRIPTION
 Start, rename, attach, detach and kill GNU screen sessions, manage the
 windows inside them, send commands, watch their screens live, save their
 output, and choose sessions that start by themselves at login or at boot.
-With no options it opens the main window.
+It has a GTK 3 window and a terminal (curses) interface, and can manage
+the sessions on a server over SSH, such as a seedbox.
+With no options it opens the main window, or the terminal interface when
+there is no desktop.
 .SH OPTIONS
+.TP
+.B \-\-tui
+Use the terminal interface. Press ? in it for the keys.
+.TP
+.BR \-\-host " " \fIuser@server\fR
+Manage the sessions on that server over SSH. The name can also be a Host
+from ~/.ssh/config. One SSH connection is shared, so you log in once.
 .TP
 .BR \-\-autostart " " login | boot | all
 Start the enabled autostart sessions for that mode now, without a window.
@@ -116,16 +130,18 @@ Version: $VERSION
 Architecture: all
 Maintainer: $MAINTAINER
 Installed-Size: $SIZE
-Depends: python3 (>= 3.7), python3-gi, gir1.2-gtk-3.0, screen
-Recommends: mate-terminal | x-terminal-emulator
+Depends: python3 (>= 3.7), screen
+Recommends: python3-gi, gir1.2-gtk-3.0, mate-terminal | x-terminal-emulator, openssh-client
 Homepage: https://github.com/spolen88/screen-manager
 Section: utils
 Priority: optional
-Description: desktop program for GNU screen sessions
- Screen Manager is a small GTK 3 program for GNU screen. Start, rename,
- attach, detach and kill sessions, manage the windows inside them, type
- commands into them, read their output without attaching, and have
- sessions start by themselves at login or when the computer starts.
+Description: manage GNU screen sessions, locally or over SSH
+ Screen Manager is a small program for GNU screen, with a GTK 3 window and
+ a terminal (curses) interface. Start, rename, attach, detach and kill
+ sessions, manage the windows inside them, type commands into them, read
+ their output without attaching, and have sessions start by themselves at
+ login or when the computer starts. It can also manage the sessions on a
+ server over SSH, such as a seedbox.
 EOF
 
 # Refresh the menu after install and removal
