@@ -55,7 +55,7 @@ except (ImportError, ValueError):
     Gdk = GLib = Pango = None
 
 APP_NAME = "Screen Manager"
-VERSION = "1.2.0"
+VERSION = "1.2.0~beta1"
 HOME = os.path.expanduser("~")
 CONF_PATH = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"),
                          "screen-manager.json")

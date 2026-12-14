@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.2.0 - 2026-12-14
+## 1.2.0 (beta 1) - 2026-12-14
 
 - Servers over SSH: manage the screen sessions on a server, such as a
   seedbox, from the "Sessions on" list in the window or with
