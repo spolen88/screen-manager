@@ -5,7 +5,8 @@
 - Servers over SSH: manage the screen sessions on a server, such as a
   seedbox, from the "Sessions on" list in the window or with
   `--host user@server`. One SSH connection is shared, so you log in once.
-  Attach opens `ssh -t server screen -r` in your terminal.
+  Attach opens `ssh -t server screen -r` in your terminal. Use
+  `user@server:port` when SSH isn't on port 22.
 - Terminal interface: `screen-manager --tui` (or just `screen-manager` when
   there's no desktop). Arrow keys to choose, Enter to attach, Ctrl+A D to
   come back, and keys for new sessions and windows, sending commands and

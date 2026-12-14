@@ -106,7 +106,19 @@ CACHE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, 
 # Server names: user@host, a name from ~/.ssh/config, or [ipv6]:port style
 # addresses. Never starting with "-", so a name can't be read as an ssh option.
 HOST_RE = re.compile(r"^[A-Za-z0-9_.@%+\[\]:][A-Za-z0-9_.@%+\[\]:-]*$")
-HOST_HELP = "Type user@server, or a Host name from ~/.ssh/config (no spaces)."
+HOST_HELP = "Type user@server or user@server:port, or a Host name from ~/.ssh/config (no spaces)."
+
+
+def split_host(host):
+    """'user@server:port' -> ('user@server', 'port'). Plain names and bare
+    IPv6 addresses come back unchanged with no port; '[::1]:2222' works too."""
+    m = re.match(r"^(.*?)\[([0-9A-Fa-f:.%]+)\](?::(\d+))?$", host)
+    if m:
+        return m.group(1) + m.group(2), m.group(3)
+    m = re.match(r"^([^:]+):(\d+)$", host)
+    if m:
+        return m.group(1), m.group(2)
+    return host, None
 
 
 def ssh_control_dir():
@@ -145,7 +157,15 @@ class Target:
         if batch:
             opts += ["-o", "BatchMode=yes"]
         opts.append("-t" if tty else "-T")
-        return opts + ["--", self.host]
+        name, port = split_host(self.host)
+        if port:
+            opts += ["-p", port]
+        return opts + ["--", name]
+
+    def ssh_command(self):
+        """How to type this server for ssh in a terminal, e.g. ssh -p 2222 user@server."""
+        name, port = split_host(self.host)
+        return "ssh -t " + (f"-p {port} " if port else "") + shlex.quote(name)
 
     def quote_path(self, path):
         """Quote a folder for the server's shell, keeping a leading ~ working."""
@@ -1641,7 +1661,7 @@ class ScreenManager(Gtk.Window):
         if s:
             cmd = f"screen -d -r {s.id}"
             if TARGET.remote:
-                cmd = f"ssh -t {shlex.quote(TARGET.host)} {shlex.quote(cmd)}"
+                cmd = f"{TARGET.ssh_command()} {shlex.quote(cmd)}"
             Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(cmd, -1)
             self.say(f"Copied: {cmd}")
 
@@ -1654,7 +1674,7 @@ class ScreenManager(Gtk.Window):
         if TARGET.remote:
             self.message(Gtk.MessageType.INFO, f"Logs are saved on {TARGET.host}",
                          f"They're in {self.log_dir()} on the server. To read one there, attach to a "
-                         "session or run:  ssh " + TARGET.host + " ls ~/screenlogs")
+                         "session or run:  " + TARGET.ssh_command() + " ls ~/screenlogs")
             return
         try:
             launch(["xdg-open", self.log_dir()])
@@ -2635,8 +2655,8 @@ Usage:
   screen-manager --version           show the version
   screen-manager --help              show this help
 
-The server can be user@server, user@server with a port in ~/.ssh/config, or any
-Host name from ~/.ssh/config. Screen Manager reuses one SSH connection, so you
+The server can be user@server, user@server:port (when SSH isn't on port 22),
+or any Host name from ~/.ssh/config. Screen Manager reuses one SSH connection, so you
 log in once. In the terminal interface, press ? for the keys.
 """
 

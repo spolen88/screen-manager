@@ -83,7 +83,9 @@ Notes for servers:
   once and refreshes are quick. If the server needs a password, it asks for it
   once in a terminal, then keeps the connection for an hour. An SSH key is
   easier: `ssh-copy-id user@server`.
-- For a server on another port, add it to `~/.ssh/config`:
+- Seedboxes often run SSH on a port other than 22. Add the port after a
+  colon: `screen-manager --tui --host you@203.0.113.5:56279`. Or add it to
+  `~/.ssh/config`:
 
   ```
   Host seedbox
